@@ -1,0 +1,28 @@
+# Build output
+build/
+dist/
+*.elf
+*.bin
+*.hex
+*.uf2
+
+# Arduino/PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+.vscode/.browse_c_cpp.db*
+.vscode/c_cpp_properties.json
+.vscode/ipch/
+
+# ESP-IDF
+sdkconfig.old
+dependencies.lock
+managed_components/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Editor
+*.swp
+*~
