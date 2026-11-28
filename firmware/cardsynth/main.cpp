@@ -5,7 +5,7 @@
 //   sharps: S D   G H J   L ;     -> C# D# F# G# A# C# D#
 //   RIGHT arrow = octave +1, LEFT arrow = octave -1
 //   o  cycle oscillator: square / saw / pulse
-//   g  cycle glide: 0 / 20 / 50 / 100 / 200 ms
+//   t  cycle glide: 0 / 20 / 50 / 100 / 200 ms  (glide Time; G is the F# note key)
 //   SPACE  master mute toggle (voices keep running)
 //   1..5   volume 24 / 48 / 96 / 160 / 255
 
@@ -67,7 +67,7 @@ void setup() {
     M5.Display.printf("audio core: %s\n", ok ? "started" : "FAILED");
   }
   M5.Display.println("Play: ZXCVB.. / SDGHJ.. (piano)");
-  M5.Display.println("o=osc g=glide arrows=octave");
+  M5.Display.println("o=osc t=glide arrows=octave");
   M5.Display.println("SPACE=mute  1-5=volume");
   M5.Display.println();
 }
@@ -101,7 +101,7 @@ static void handle_keys() {
       static const char *names[3] = { "square", "saw", "pulse" };
       M5.Display.printf("[osc %s]", names[t]);
     }
-    if (c == 'g') {
+    if (c == 't') {
       static const float glides[5] = { 0, 20, 50, 100, 200 };
       float cur = synth_glide_ms();
       int next = 0;
