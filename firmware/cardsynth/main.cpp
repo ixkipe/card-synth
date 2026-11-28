@@ -11,6 +11,7 @@
 
 #include <M5Unified.h>
 #include <M5Cardputer.h>
+#include <Preferences.h>
 #include "audio_core.h"
 #include "synth_engine.h"
 #include "diag.h"
@@ -22,6 +23,8 @@ using namespace cardsynth;
 namespace cardsynth {
 volatile uint32_t diag_loop_ms = 0;
 volatile uint8_t  diag_loop_phase = LP_NONE;
+volatile uint32_t diag_render_ms = 0;
+volatile uint8_t  diag_render_phase = RP_NONE;
 }
 
 static inline void phase(LoopPhase p) {
@@ -73,6 +76,27 @@ void setup() {
   M5.Display.setTextColor(TFT_GREENYELLOW, TFT_BLACK);
   M5.Display.println("== CardSynth Phase 2: synth engine ==");
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+
+  // replay a watchdog dump saved before the previous reboot, then clear it
+  {
+    Preferences prefs;
+    prefs.begin("diag", true);
+    String d = prefs.getString("dump", "");
+    prefs.end();
+    if (d.length() > 0) {
+      Serial.print("[prev-WDT-dump]\n");
+      Serial.print(d);
+      M5.Display.setTextColor(TFT_RED, TFT_BLACK);
+      M5.Display.print("[prev WDT]\n");
+      M5.Display.print(d);
+      M5.Display.println();
+      M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+      Preferences w;
+      w.begin("diag", false);
+      w.remove("dump");
+      w.end();
+    }
+  }
 
   speaker_ok = M5.Speaker.isEnabled();
   synth_init();

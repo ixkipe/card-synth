@@ -17,9 +17,19 @@ enum LoopPhase : uint8_t {
   LP_DELAY = 5,         // idle delay
 };
 
-extern volatile uint32_t diag_loop_ms;   // esp_timer ms of last loop pass
-extern volatile uint8_t  diag_loop_phase;
+// render task phase markers
+enum RenderPhase : uint8_t {
+  RP_NONE = 0,
+  RP_WAIT = 1,          // waiting for a free buffer (queue receive)
+  RP_FILL = 2,          // inside synth_render
+  RP_PLAY = 3,          // inside M5.Speaker.playRaw
+};
 
-void diag_check_loop();   // called by the audio task each buffer
+extern volatile uint32_t diag_loop_ms;    // esp_timer ms of last UI loop pass
+extern volatile uint8_t  diag_loop_phase;
+extern volatile uint32_t diag_render_ms;  // esp_timer ms of last render pass
+extern volatile uint8_t  diag_render_phase;
+
+void diag_render_tick(uint8_t phase);     // called by the render task each step
 
 } // namespace cardsynth

@@ -2,6 +2,7 @@
 #include "diag.h"
 
 #include <M5Unified.h>
+#include <Preferences.h>
 #include "synth_engine.h"
 
 #include "freertos/FreeRTOS.h"
@@ -25,35 +26,80 @@ static std::atomic<bool> s_running{ true };   // master mute gate (stream stays 
 static AudioStats s_stats{};
 
 // ------------------------------------------------------------------
-// software watchdog: the audio task is independent of the UI loop,
-// so it can detect and report an UI stall from a live context.
+// software watchdog: an independent low-priority task on core 0 that
+// watches BOTH the UI loop and the render task. Diagnostics are saved
+// to NVS before anything else, so they survive even if USB and SPI are
+// wedged at stall time; setup() replays the dump on the next boot.
 // ------------------------------------------------------------------
-void diag_check_loop() {
-  static bool reported = false;
-  uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
-  uint32_t gap = now_ms - diag_loop_ms;
-  if (reported || gap < 3000) return;
-  reported = true;
-
-  Serial.println("[WDT] UI loop stalled!");
-  Serial.printf("[WDT] stall gap %u ms, loop phase %u\n", (unsigned)gap, (unsigned)diag_loop_phase);
+static void build_dump(char *buf, size_t len, uint32_t now_ms) {
+  size_t p = 0;
+  p += snprintf(buf + p, len - p, "UI gap %u ms phase %u | RENDER gap %u ms phase %u\n",
+                (unsigned)(now_ms - diag_loop_ms), (unsigned)diag_loop_phase,
+                (unsigned)(now_ms - diag_render_ms), (unsigned)diag_render_phase);
+  const AudioStats &s = s_stats;
+  p += snprintf(buf + p, len - p, "bufs %u underruns %u load %.1f%% max %.1f%%\n",
+                s.buffers_rendered, s.underruns, s.load_pct, s.load_pct_max);
 #if configUSE_TRACE_FACILITY
   {
     static TaskStatus_t sts[20];
     UBaseType_t n = uxTaskGetSystemState(sts, 20, nullptr);
-    for (UBaseType_t i = 0; i < n; i++) {
-      Serial.printf("[WDT] task %s state=%u prio=%u hwm=%u\n",
+    for (UBaseType_t i = 0; i < n && p < len - 64; i++) {
+      p += snprintf(buf + p, len - p, "task %s st=%u pri=%u hwm=%u\n",
                     sts[i].pcTaskName, (unsigned)sts[i].eCurrentState,
                     (unsigned)sts[i].uxCurrentPriority, (unsigned)sts[i].usStackHighWaterMark);
     }
   }
 #else
-  Serial.println("[WDT] trace facility disabled, no task dump");
+  p += snprintf(buf + p, len - p, "trace facility disabled\n");
 #endif
-  Serial.println("[WDT] rebooting");
-  vTaskDelay(pdMS_TO_TICKS(300));
+}
+
+static void diag_check_now(uint32_t now_ms) {
+  static bool reported = false;
+  if (reported) return;
+  bool loop_stale  = diag_loop_ms   && (now_ms - diag_loop_ms)   > 3000;
+  bool rend_stale  = diag_render_ms && (now_ms - diag_render_ms) > 3000;
+  if (!loop_stale && !rend_stale) return;
+  reported = true;
+
+  static char dump[1024];
+  build_dump(dump, sizeof(dump), now_ms);
+
+  // 1. persist first: survives wedged USB/SPI and the reboot itself
+  {
+    Preferences prefs;
+    prefs.begin("diag", false);
+    prefs.putString("dump", dump);
+    prefs.end();
+  }
+
+  // 2. best-effort live channels (may block if the wedged task held locks)
+  Serial.printf("[WDT] %s", dump);
+  M5.Display.fillRect(0, 0, M5.Display.width(), M5.Display.height(), TFT_BLACK);
+  M5.Display.setCursor(0, 0);
+  M5.Display.setTextScroll(true);
+  M5.Display.setTextColor(TFT_RED, TFT_BLACK);
+  M5.Display.print("[WDT]\n");
+  M5.Display.print(dump);
+  vTaskDelay(pdMS_TO_TICKS(500));
+
+  // 3. recovery
   esp_restart();
   for (;;) {}
+}
+
+static void wdt_task(void *) {
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(500));
+    if (!diag_loop_ms || !diag_render_ms) continue;   // not primed yet
+    diag_check_now((uint32_t)(esp_timer_get_time() / 1000ULL));
+  }
+}
+
+// called by the render task each iteration (cheap)
+void diag_render_tick(uint8_t phase) {
+  diag_render_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+  diag_render_phase = phase;
 }
 
 // ------------------------------------------------------------------
@@ -89,13 +135,14 @@ static void render_task(void *) {
   float ema = 0.0f, peak = 0.0f;
 
   for (;;) {
+    diag_render_tick(RP_WAIT);
     int idx = -1;
     if (xQueueReceive(s_free_q, &idx, pdMS_TO_TICKS(100)) != pdTRUE) {
       s_stats.underruns++;   // starved: nothing was ready in a whole buffer period
       continue;
     }
     uint64_t t0 = esp_timer_get_time();
-    diag_check_loop();     // software watchdog on the UI loop
+    diag_render_tick(RP_FILL);
     fill_buffer(idx);
     uint64_t dt = esp_timer_get_time() - t0;
     float load = 100.0f * (float)dt / (float)buffer_time_us;
@@ -105,6 +152,7 @@ static void render_task(void *) {
     s_stats.load_pct_max = peak;
     s_stats.buffers_rendered++;
 
+    diag_render_tick(RP_PLAY);
     if (!M5.Speaker.playRaw(s_buffers[idx], kFramesPerBuf, kSampleRate,
                             /*stereo*/ false, /*repeat*/ 1, kStreamChannel,
                             /*stop_current*/ false)) {
@@ -130,6 +178,12 @@ bool audio_core_start() {
   }
   if (xTaskCreatePinnedToCore(render_task, "synth-audio", 4096, nullptr,
                               /*prio*/ 5, &s_task, /*core*/ 1) != pdPASS) {
+    return false;
+  }
+  // independent watchdog on core 0 (lowest priority, tiny stack)
+  TaskHandle_t wdt_handle = nullptr;
+  if (xTaskCreatePinnedToCore(wdt_task, "wdt", 4096, nullptr,
+                              /*prio*/ 1, &wdt_handle, /*core*/ 0) != pdPASS) {
     return false;
   }
   return true;
