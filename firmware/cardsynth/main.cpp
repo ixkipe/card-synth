@@ -1,23 +1,46 @@
-// CardSynth Phase 1 — audio core test: continuous sine via the render
-// task, with CPU load + underrun telemetry on the display.
+// CardSynth Phase 2 — playable keyboard synth.
 //
-// Keys:
-//   SPACE  toggle test tone / silence
-//   f      cycle tone freq 220 / 440 / 1000 Hz
-//   1..5   volume 24 / 48 / 96 / 160 / 255 (test chirp)
+// Keyboard-as-piano (default octave C4 = 60):
+//   whites: Z X C V B N M , . /   -> C D E F G A B C D E
+//   sharps: S D   G H J   L ;     -> C# D# F# G# A# C# D#
+//   RIGHT arrow = octave +1, LEFT arrow = octave -1
+//   o  cycle oscillator: square / saw / pulse
+//   g  cycle glide: 0 / 20 / 50 / 100 / 200 ms
+//   SPACE  master mute toggle (voices keep running)
+//   1..5   volume 24 / 48 / 96 / 160 / 255
 
 #include <M5Unified.h>
 #include <M5Cardputer.h>
 #include "audio_core.h"
+#include "synth_engine.h"
 
 using namespace cardsynth;
 
+// piano mapping: character -> semitone offset from current octave root
+struct KeyMap { char ch; int8_t semitone; };
+static const KeyMap kKeyMap[] = {
+  { 'z', 0 },  { 'x', 2 },  { 'c', 4 },  { 'v', 5 },  { 'b', 7 },
+  { 'n', 9 },  { 'm', 11 }, { ',', 12 }, { '.', 14 }, { '/', 16 },
+  { 's', 1 },  { 'd', 3 },  { 'g', 6 },  { 'h', 8 },  { 'j', 10 },
+  { 'l', 13 }, { ';', 15 },
+};
+static constexpr int kKeyMapCount = sizeof(kKeyMap) / sizeof(kKeyMap[0]);
+
+static int s_octave = 60;              // root MIDI note of the lowest white key
+static bool s_held[128] = {};
 static bool speaker_ok = false;
+static bool mute = false;
+
+static const char *note_name(uint8_t m) {
+  static const char *names[12] = { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" };
+  static char buf[8];
+  snprintf(buf, sizeof(buf), "%s%d", names[m % 12], m / 12 - 1);
+  return buf;
+}
 
 static void apply_volume(uint8_t v) {
   M5.Speaker.setVolume(v);
   M5.Display.printf("[vol %u]", v);
-  M5.Speaker.tone(440, 100);
 }
 
 void setup() {
@@ -33,66 +56,111 @@ void setup() {
   M5.Display.fillScreen(TFT_BLACK);
 
   M5.Display.setTextColor(TFT_GREENYELLOW, TFT_BLACK);
-  M5.Display.println("== CardSynth Phase 1: audio core ==");
+  M5.Display.println("== CardSynth Phase 2: synth engine ==");
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
 
   speaker_ok = M5.Speaker.isEnabled();
-  if (!speaker_ok) {
-    M5.Display.setTextColor(TFT_RED, TFT_BLACK);
-    M5.Display.println("Speaker DISABLED");
-    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-  } else {
+  synth_init();
+  if (speaker_ok) {
     M5.Speaker.setVolume(48);
     bool ok = audio_core_start();
-    M5.Display.printf("audio core: %s (440Hz sine)\n", ok ? "started" : "FAILED");
-    if (ok) M5.Speaker.tone(880, 80);
+    M5.Display.printf("audio core: %s\n", ok ? "started" : "FAILED");
   }
-
-  M5.Display.println("SPACE tone  | f freq | 1-5 vol");
+  M5.Display.println("Play: ZXCVB.. / SDGHJ.. (piano)");
+  M5.Display.println("o=osc g=glide arrows=octave");
+  M5.Display.println("SPACE=mute  1-5=volume");
   M5.Display.println();
 }
 
-static void draw_stats() {
+static void handle_keys() {
+  if (!M5Cardputer.Keyboard.isChange()) return;
+
+  // piano keys: press/release edge detection per character
+  for (int i = 0; i < kKeyMapCount; i++) {
+    char ch = kKeyMap[i].ch;
+    bool pressed = M5Cardputer.Keyboard.isKeyPressed(ch);
+    if (pressed && !s_held[(uint8_t)ch]) {
+      s_held[(uint8_t)ch] = true;
+      synth_note_on((uint8_t)(s_octave + kKeyMap[i].semitone));
+    } else if (!pressed && s_held[(uint8_t)ch]) {
+      s_held[(uint8_t)ch] = false;
+      synth_note_off((uint8_t)(s_octave + kKeyMap[i].semitone));
+    }
+  }
+
+  auto st = M5Cardputer.Keyboard.keysState();
+
+  // octave shift via arrow keys (fn+arrow or dedicated arrows)
+  if (st.right) { s_octave += 12; if (s_octave > 84) s_octave = 84; M5.Display.printf("[oct %s]", note_name((uint8_t)s_octave)); }
+  if (st.left)  { s_octave -= 12; if (s_octave < 24) s_octave = 24; M5.Display.printf("[oct %s]", note_name((uint8_t)s_octave)); }
+
+  for (auto c : st.word) {
+    if (c == 'o') {
+      int t = ((int)synth_osc() + 1) % 3;
+      synth_set_osc((OscType)t);
+      static const char *names[3] = { "square", "saw", "pulse" };
+      M5.Display.printf("[osc %s]", names[t]);
+    }
+    if (c == 'g') {
+      static const float glides[5] = { 0, 20, 50, 100, 200 };
+      float cur = synth_glide_ms();
+      int next = 0;
+      for (int i = 0; i < 4; i++) if (cur == glides[i]) next = i + 1;
+      synth_set_glide_ms(glides[next]);
+      M5.Display.printf("[glide %.0fms]", glides[next]);
+    }
+    if (c == ' ') {
+      mute = !mute;
+      audio_core_set_running(!mute);
+      M5.Display.printf("[master %s]", mute ? "MUTE" : "ON");
+    }
+    if (c == '1') apply_volume(24);
+    if (c == '2') apply_volume(48);
+    if (c == '3') apply_volume(96);
+    if (c == '4') apply_volume(160);
+    if (c == '5') apply_volume(255);
+  }
+}
+
+static void draw_status() {
   const AudioStats &st = audio_core_stats();
+
+  // parameter line
+  M5.Display.fillRect(0, 40, M5.Display.width(), 20, TFT_BLACK);
+  M5.Display.setCursor(0, 40);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  static const char *osc_names[3] = { "square", "saw   ", "pulse " };
+  M5.Display.printf("osc %s glide %3.0fms oct %s",
+                    osc_names[(int)synth_osc()], synth_glide_ms(),
+                    note_name((uint8_t)s_octave));
+
+  // playing voices
+  M5.Display.fillRect(0, 52, M5.Display.width(), 12, TFT_BLACK);
+  M5.Display.setCursor(0, 52);
+  M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+  uint8_t notes[16];
+  uint8_t n = synth_playing_notes(notes, 16);
+  M5.Display.printf("voices %d: ", n);
+  for (int i = 0; i < n; i++) M5.Display.printf("%s ", note_name(notes[i]));
+
+  // audio telemetry
   M5.Display.fillRect(0, M5.Display.height() - 10, M5.Display.width(), 10, TFT_BLACK);
   M5.Display.setCursor(0, M5.Display.height() - 10);
-  M5.Display.setTextColor(st.underruns ? TFT_ORANGE : TFT_GREEN, TFT_BLACK);
+  M5.Display.setTextColor(st.underruns ? TFT_ORANGE : TFT_WHITE, TFT_BLACK);
   M5.Display.printf("load %.1f%% max %.1f%% underrun %u %s",
-                    st.load_pct, st.load_pct_max, st.underruns,
-                    audio_core_running() ? "RUN" : "STOP");
+                    st.load_pct, st.load_pct_max, st.underruns, mute ? "MUTE" : "RUN");
 }
 
 void loop() {
   M5.update();
   M5Cardputer.update();
-
-  if (M5Cardputer.Keyboard.isPressed()) {
-    auto st = M5Cardputer.Keyboard.keysState();
-    for (auto c : st.word) {
-      if (c == ' ') {
-        audio_core_set_running(!audio_core_running());
-        M5.Display.println();
-        M5.Display.println(audio_core_running() ? "[tone ON]" : "[tone OFF]");
-      }
-      if (c == 'f') {
-        static float freqs[3] = { 220, 440, 1000 };
-        static int i = 1;
-        i = (i + 1) % 3;
-        audio_core_set_freq(freqs[i]);
-        M5.Display.printf("[freq %.0fHz]", freqs[i]);
-      }
-      static const uint8_t vols[5] = { 24, 48, 96, 160, 255 };
-      for (int i = 0; i < 5; i++) {
-        if (c == '1' + i) apply_volume(vols[i]);
-      }
-    }
-  }
+  handle_keys();
 
   static uint32_t last = 0;
-  if (millis() - last > 250) {
+  if (millis() - last > 200) {
     last = millis();
-    draw_stats();
+    draw_status();
   }
 
-  delay(10);
+  delay(2);
 }

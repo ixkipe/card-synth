@@ -20,9 +20,8 @@ struct AudioStats {
 };
 
 bool audio_core_start();                 // spawn render task + prime stream
-void audio_core_set_running(bool run);   // true = test tone, false = silence
+void audio_core_set_running(bool run);   // true = synth passes through, false = muted
 bool audio_core_running();
-void audio_core_set_freq(float hz);
 const AudioStats &audio_core_stats();
 
 } // namespace cardsynth

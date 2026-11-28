@@ -34,9 +34,9 @@ Spec: see `spec.md`. Scope locked: **no filter, no ADSR, no LFO, no chorus/delay
 - Note: the USB-host spike sketch is already written (`spike/usb_host_spike/usb_host_spike.ino`) and waits for the final phase. No longer a go/no-go gate for anything else.
 
 ### Phase 1 — Audio core (2–3 days)
-- [ ] FreeRTOS audio task, ring buffer, sink switch (speaker / jack)
-- [ ] CPU-headroom measurement, lock 44.1 kHz
-- Deliverable: silent-but-stable audio pipeline
+- [x] FreeRTOS audio task, ring buffer, sink switch (speaker / jack)
+- [x] CPU-headroom measurement, lock 44.1 kHz — measured: **4.1% load (max 4.7%), 0 underruns** for one sinf/sample voice; ES8311 codec confirmed on the ADV speaker path
+- Deliverable: silent-but-stable audio pipeline — **delivered**
 
 ### Phase 2 — Synth engine (~1 week)
 - [ ] Voice struct, polyBLEP square / saw / pulse

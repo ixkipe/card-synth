@@ -1,6 +1,7 @@
 #include "audio_core.h"
 
 #include <M5Unified.h>
+#include "synth_engine.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -19,8 +20,7 @@ static QueueHandle_t s_free_q = nullptr;   // buffer indexes released by the spe
 static TaskHandle_t  s_task     = nullptr;
 static volatile uint32_t s_release_ptr[kBufferCount]; // map data ptr -> index
 
-static std::atomic<bool> s_running{ false };
-static std::atomic<float> s_freq{ 440.0f };
+static std::atomic<bool> s_running{ true };   // master mute gate (stream stays alive)
 static AudioStats s_stats{};
 
 // ------------------------------------------------------------------
@@ -43,16 +43,11 @@ static void on_buffer_release(void *args, const void *data, uint8_t channel) {
 
 // ------------------------------------------------------------------
 static void fill_buffer(int idx) {
-  const float freq = s_freq.load(std::memory_order_relaxed);
-  const bool  run  = s_running.load(std::memory_order_relaxed);
-  static float phase = 0.0f;
-  const float dphase = freq / (float)kSampleRate;
+  const bool run = s_running.load(std::memory_order_relaxed);
   int16_t *out = s_buffers[idx];
-  for (size_t n = 0; n < kFramesPerBuf; n++) {
-    float s = run ? sinf(phase * 6.2831853f) * 8000.0f : 0.0f;  // ~25% FS
-    phase += dphase;
-    if (phase >= 1.0f) phase -= 1.0f;
-    out[n] = (int16_t)s;
+  synth_render(out, kFramesPerBuf);
+  if (!run) {
+    for (size_t n = 0; n < kFramesPerBuf; n++) out[n] = 0;
   }
 }
 
@@ -103,13 +98,11 @@ bool audio_core_start() {
                               /*prio*/ 5, &s_task, /*core*/ 1) != pdPASS) {
     return false;
   }
-  s_running = true;
   return true;
 }
 
 void audio_core_set_running(bool run) { s_running = run; }
 bool audio_core_running()             { return s_running.load(); }
-void audio_core_set_freq(float hz)    { s_freq = hz; }
 const AudioStats &audio_core_stats()  { return s_stats; }
 
 } // namespace cardsynth
