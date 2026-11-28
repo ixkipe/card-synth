@@ -14,6 +14,9 @@
 #include "audio_core.h"
 #include "synth_engine.h"
 
+#include "esp_task_wdt.h"
+#include <Arduino.h>
+
 using namespace cardsynth;
 
 // piano mapping: character -> semitone offset from current octave root
@@ -44,6 +47,17 @@ static void apply_volume(uint8_t v) {
 }
 
 void setup() {
+  Serial.begin(115200);
+  // task watchdog on the UI loop: if it ever stalls (e.g. a hung I2C read),
+  // the backtrace is printed to serial and the device reboots instead of
+  // freezing until a manual reset.
+  esp_task_wdt_config_t wdt = {};
+  wdt.timeout_ms = 3000;
+  wdt.idle_core_mask = 0;
+  wdt.trigger_panic = true;
+  esp_task_wdt_init(&wdt);
+  esp_task_wdt_add(NULL);
+
   auto cfg = M5.config();
   cfg.internal_spk = true;
   cfg.internal_mic = false;
@@ -74,7 +88,6 @@ void setup() {
 
 static void handle_keys() {
   if (!M5Cardputer.Keyboard.isChange()) return;
-
   // piano keys: press/release edge detection per character
   for (int i = 0; i < kKeyMapCount; i++) {
     char ch = kKeyMap[i].ch;
@@ -89,6 +102,14 @@ static void handle_keys() {
   }
 
   auto st = M5Cardputer.Keyboard.keysState();
+
+  // panic recovery: ESC kills every sounding voice and clears held keys
+  if (st.esc) {
+    synth_all_notes_off();
+    memset(s_held, 0, sizeof(s_held));
+    M5.Display.printf("[ALL NOTES OFF]");
+    Serial.println("[esc] all notes off");
+  }
 
   // octave shift via arrow keys (fn+arrow or dedicated arrows)
   if (st.right) { s_octave += 12; if (s_octave > 84) s_octave = 84; M5.Display.printf("[oct %s]", note_name((uint8_t)s_octave)); }
@@ -152,6 +173,27 @@ static void draw_status() {
 }
 
 void loop() {
+  esp_task_wdt_reset();
+
+  // loop stall instrumentation: never expect > ~50 ms here
+  static uint32_t last_iter = 0;
+  static uint32_t max_gap = 0;
+  uint32_t now = millis();
+  uint32_t gap = now - last_iter;
+  if (last_iter && gap > max_gap) {
+    max_gap = gap;
+    if (gap > 300) Serial.printf("[ui] loop gap %u ms\n", gap);
+  }
+  last_iter = now;
+
+  static uint32_t last_hb = 0;
+  if (now - last_hb > 5000) {
+    last_hb = now;
+    const AudioStats &s = audio_core_stats();
+    Serial.printf("[hb] t=%lu voices=%d underrun=%u ui_gap=%u\n",
+                  (unsigned long)now, synth_active_voices(), s.underruns, (unsigned)max_gap);
+  }
+
   M5.update();
   M5Cardputer.update();
   handle_keys();
