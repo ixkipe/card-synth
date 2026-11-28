@@ -27,7 +27,7 @@ Spec: see `spec.md`. Scope locked: **no filter, no ADSR, no LFO, no chorus/delay
 ## Phases
 
 ### Phase 0 — Bring-up (2–3 days)
-- [ ] Toolchain: Arduino-ESP32 + M5Unified/M5GFX, build + flash loop established
+- [x] Toolchain: Arduino-ESP32 + M5Unified/M5GFX, build + flash loop established (compile verified)
 - [ ] Display, keyboard, speaker output verified on the ADV
 - [ ] 3.5 mm jack listen test (shared PWM path confirmed or rejected)
 - Deliverable: hardware validated
