@@ -215,8 +215,13 @@ void loop() {
   if (now - last_hb > 5000) {
     last_hb = now;
     const AudioStats &s = audio_core_stats();
-    Serial.printf("[hb] t=%lu voices=%d underrun=%u ui_gap=%u\n",
-                  (unsigned long)now, synth_active_voices(), s.underruns, (unsigned)max_gap);
+    uint32_t isr = 0, ev = 0, pass = 0;
+    M5Cardputer.Keyboard.readerStats(isr, ev, pass);
+    bool tca_ok = M5.In_I2C.scanID(0x34);   // TCA8418 keyboard controller
+    bool es_ok  = M5.In_I2C.scanID(0x18);   // ES8311 codec
+    Serial.printf("[hb] t=%lu voices=%d underrun=%u ui_gap=%u kbd isr=%u ev=%u pass=%u i2c tca=%d es=%d\n",
+                  (unsigned long)now, synth_active_voices(), s.underruns, (unsigned)max_gap,
+                  (unsigned)isr, (unsigned)ev, (unsigned)pass, (int)tca_ok, (int)es_ok);
   }
 
   static uint32_t last_kbd = 0;
