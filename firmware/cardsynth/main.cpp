@@ -13,11 +13,21 @@
 #include <M5Cardputer.h>
 #include "audio_core.h"
 #include "synth_engine.h"
+#include "diag.h"
 
-#include "esp_task_wdt.h"
 #include <Arduino.h>
 
 using namespace cardsynth;
+
+namespace cardsynth {
+volatile uint32_t diag_loop_ms = 0;
+volatile uint8_t  diag_loop_phase = LP_NONE;
+}
+
+static inline void phase(LoopPhase p) {
+  diag_loop_phase = p;
+  diag_loop_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+}
 
 // piano mapping: character -> semitone offset from current octave root
 struct KeyMap { char ch; int8_t semitone; };
@@ -48,15 +58,6 @@ static void apply_volume(uint8_t v) {
 
 void setup() {
   Serial.begin(115200);
-  // task watchdog on the UI loop: if it ever stalls (e.g. a hung I2C read),
-  // the backtrace is printed to serial and the device reboots instead of
-  // freezing until a manual reset.
-  esp_task_wdt_config_t wdt = {};
-  wdt.timeout_ms = 3000;
-  wdt.idle_core_mask = 0;
-  wdt.trigger_panic = true;
-  esp_task_wdt_init(&wdt);
-  esp_task_wdt_add(NULL);
 
   auto cfg = M5.config();
   cfg.internal_spk = true;
@@ -173,7 +174,7 @@ static void draw_status() {
 }
 
 void loop() {
-  esp_task_wdt_reset();
+  phase(LP_NONE);
 
   // loop stall instrumentation: never expect > ~50 ms here
   static uint32_t last_iter = 0;
@@ -182,7 +183,7 @@ void loop() {
   uint32_t gap = now - last_iter;
   if (last_iter && gap > max_gap) {
     max_gap = gap;
-    if (gap > 300) Serial.printf("[ui] loop gap %u ms\n", gap);
+    if (gap > 150) Serial.printf("[ui] loop gap %u ms\n", gap);
   }
   last_iter = now;
 
@@ -194,15 +195,29 @@ void loop() {
                   (unsigned long)now, synth_active_voices(), s.underruns, (unsigned)max_gap);
   }
 
+  static uint32_t last_kbd = 0;
+  phase(LP_M5_UPDATE);
   M5.update();
-  M5Cardputer.update();
+  // throttle keyboard I2C scanning: the ADV's TCA8418 shares the internal
+  // I2C bus with the ES8311 codec; heavy mashing used to produce ~60-77 ms
+  // loop gaps and eventual wedges. 5 ms poll rate is plenty musical.
+  if (now - last_kbd >= 5) {
+    last_kbd = now;
+    phase(LP_KBD_UPDATE);
+    M5Cardputer.update();
+  } else {
+    diag_loop_phase = LP_KEYS;   // skip markers below, reuse last state
+  }
+  phase(LP_KEYS);
   handle_keys();
 
+  phase(LP_DRAW);
   static uint32_t last = 0;
   if (millis() - last > 200) {
     last = millis();
     draw_status();
   }
 
+  phase(LP_DELAY);
   delay(2);
 }

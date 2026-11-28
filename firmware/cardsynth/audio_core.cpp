@@ -1,4 +1,5 @@
 #include "audio_core.h"
+#include "diag.h"
 
 #include <M5Unified.h>
 #include "synth_engine.h"
@@ -22,6 +23,38 @@ static volatile uint32_t s_release_ptr[kBufferCount]; // map data ptr -> index
 
 static std::atomic<bool> s_running{ true };   // master mute gate (stream stays alive)
 static AudioStats s_stats{};
+
+// ------------------------------------------------------------------
+// software watchdog: the audio task is independent of the UI loop,
+// so it can detect and report an UI stall from a live context.
+// ------------------------------------------------------------------
+void diag_check_loop() {
+  static bool reported = false;
+  uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+  uint32_t gap = now_ms - diag_loop_ms;
+  if (reported || gap < 3000) return;
+  reported = true;
+
+  Serial.println("[WDT] UI loop stalled!");
+  Serial.printf("[WDT] stall gap %u ms, loop phase %u\n", (unsigned)gap, (unsigned)diag_loop_phase);
+#if configUSE_TRACE_FACILITY
+  {
+    static TaskStatus_t sts[20];
+    UBaseType_t n = uxTaskGetSystemState(sts, 20, nullptr);
+    for (UBaseType_t i = 0; i < n; i++) {
+      Serial.printf("[WDT] task %s state=%u prio=%u hwm=%u\n",
+                    sts[i].pcTaskName, (unsigned)sts[i].eCurrentState,
+                    (unsigned)sts[i].uxCurrentPriority, (unsigned)sts[i].usStackHighWaterMark);
+    }
+  }
+#else
+  Serial.println("[WDT] trace facility disabled, no task dump");
+#endif
+  Serial.println("[WDT] rebooting");
+  vTaskDelay(pdMS_TO_TICKS(300));
+  esp_restart();
+  for (;;) {}
+}
 
 // ------------------------------------------------------------------
 // buffer release callback: runs in the M5 speaker task context.
@@ -62,6 +95,7 @@ static void render_task(void *) {
       continue;
     }
     uint64_t t0 = esp_timer_get_time();
+    diag_check_loop();     // software watchdog on the UI loop
     fill_buffer(idx);
     uint64_t dt = esp_timer_get_time() - t0;
     float load = 100.0f * (float)dt / (float)buffer_time_us;
