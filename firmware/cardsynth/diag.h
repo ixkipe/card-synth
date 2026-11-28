@@ -30,6 +30,11 @@ extern volatile uint8_t  diag_loop_phase;
 extern volatile uint32_t diag_render_ms;  // esp_timer ms of last render pass
 extern volatile uint8_t  diag_render_phase;
 
+// keyboard health, updated by the UI loop for the stall dump
+extern volatile uint32_t diag_kbd_isr;
+extern volatile uint32_t diag_kbd_ev;
+extern volatile uint32_t diag_kbd_storm;  // storm-recovery events
+
 void diag_render_tick(uint8_t phase);     // called by the render task each step
 
 } // namespace cardsynth

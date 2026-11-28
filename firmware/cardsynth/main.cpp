@@ -25,6 +25,9 @@ volatile uint32_t diag_loop_ms = 0;
 volatile uint8_t  diag_loop_phase = LP_NONE;
 volatile uint32_t diag_render_ms = 0;
 volatile uint8_t  diag_render_phase = RP_NONE;
+volatile uint32_t diag_kbd_isr = 0;
+volatile uint32_t diag_kbd_ev = 0;
+volatile uint32_t diag_kbd_storm = 0;
 }
 
 static inline void phase(LoopPhase p) {
@@ -46,6 +49,12 @@ static int s_octave = 60;              // root MIDI note of the lowest white key
 static bool s_held[128] = {};
 static bool speaker_ok = false;
 static bool mute = false;
+
+// keyboard ISR-storm detection: a healthy INT edge rate is a few dozen
+// per burst; an oscillating/stuck INT line produces hundreds per few ms
+// and starves the CPU. On a sustained storm the TCA8418 is fully re-init'd.
+static uint32_t s_last_kbd_isr = 0;
+static int s_storm_passes = 0;
 
 static const char *note_name(uint8_t m) {
   static const char *names[12] = { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" };
@@ -112,6 +121,28 @@ void setup() {
 }
 
 static void handle_keys() {
+  // ISR-storm watch: compare INT edge count against the previous pass
+  uint32_t isr = 0, ev = 0, pass = 0;
+  M5Cardputer.Keyboard.readerStats(isr, ev, pass);
+  diag_kbd_isr = isr;
+  diag_kbd_ev = ev;
+  uint32_t edge_rate = isr - s_last_kbd_isr;
+  s_last_kbd_isr = isr;
+  if (edge_rate > 50) {
+    if (++s_storm_passes >= 3) {
+      s_storm_passes = 0;
+      diag_kbd_storm++;
+      Serial.printf("[kbd] ISR STORM (rate %u), recovering TCA8418\n", (unsigned)edge_rate);
+      M5Cardputer.Keyboard.recover();
+      memset(s_held, 0, sizeof(s_held));
+      synth_all_notes_off();
+      s_last_kbd_isr = 0;
+      Serial.println("[kbd] recovery done");
+    }
+  } else {
+    s_storm_passes = 0;
+  }
+
   if (!M5Cardputer.Keyboard.isChange()) return;
   // piano keys: press/release edge detection per character
   for (int i = 0; i < kKeyMapCount; i++) {
@@ -193,8 +224,9 @@ static void draw_status() {
   M5.Display.fillRect(0, M5.Display.height() - 10, M5.Display.width(), 10, TFT_BLACK);
   M5.Display.setCursor(0, M5.Display.height() - 10);
   M5.Display.setTextColor(st.underruns ? TFT_ORANGE : TFT_WHITE, TFT_BLACK);
-  M5.Display.printf("load %.1f%% max %.1f%% underrun %u %s",
-                    st.load_pct, st.load_pct_max, st.underruns, mute ? "MUTE" : "RUN");
+  M5.Display.printf("load %.1f%% max %.1f%% underrun %u %s storm %u",
+                    st.load_pct, st.load_pct_max, st.underruns, mute ? "MUTE" : "RUN",
+                    (unsigned)diag_kbd_storm);
 }
 
 void loop() {

@@ -37,6 +37,8 @@ static void build_dump(char *buf, size_t len, uint32_t now_ms) {
                 (unsigned)(now_ms - diag_loop_ms), (unsigned)diag_loop_phase,
                 (unsigned)(now_ms - diag_render_ms), (unsigned)diag_render_phase);
   const AudioStats &s = s_stats;
+  p += snprintf(buf + p, len - p, "kbd isr=%u ev=%u storms=%u\n",
+                (unsigned)diag_kbd_isr, (unsigned)diag_kbd_ev, (unsigned)diag_kbd_storm);
   p += snprintf(buf + p, len - p, "bufs %u underruns %u load %.1f%% max %.1f%%\n",
                 s.buffers_rendered, s.underruns, s.load_pct, s.load_pct_max);
 #if configUSE_TRACE_FACILITY
@@ -65,25 +67,15 @@ static void diag_check_now(uint32_t now_ms) {
   static char dump[1024];
   build_dump(dump, sizeof(dump), now_ms);
 
-  // 1. persist first: survives wedged USB/SPI and the reboot itself
+  // persist first: survives wedged USB/SPI and the reboot itself.
+  // no serial/display attempts here: at stall time those paths can be
+  // blocked by the wedged core, and the reboot must not depend on them.
   {
     Preferences prefs;
     prefs.begin("diag", false);
     prefs.putString("dump", dump);
     prefs.end();
   }
-
-  // 2. best-effort live channels (may block if the wedged task held locks)
-  Serial.printf("[WDT] %s", dump);
-  M5.Display.fillRect(0, 0, M5.Display.width(), M5.Display.height(), TFT_BLACK);
-  M5.Display.setCursor(0, 0);
-  M5.Display.setTextScroll(true);
-  M5.Display.setTextColor(TFT_RED, TFT_BLACK);
-  M5.Display.print("[WDT]\n");
-  M5.Display.print(dump);
-  vTaskDelay(pdMS_TO_TICKS(500));
-
-  // 3. recovery
   esp_restart();
   for (;;) {}
 }
