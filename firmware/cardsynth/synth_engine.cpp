@@ -8,112 +8,256 @@
 namespace cardsynth {
 
 // ------------------------------------------------------------------
-// Voice
+// mono voice: one sounding note, three free-running oscillators.
+// The oscillators never reset phase on a new note — only the phase
+// increments move, which keeps legato transitions click-free and lets
+// glide start from the previous pitch (mono classic).
 // ------------------------------------------------------------------
 struct Voice {
-  bool     active    = false;
-  uint8_t  note      = 0;
-  float    phase     = 0.0f;      // 0..1
-  float    phase_inc = 0.0f;      // current (slew) frequency / kSampleRate
-  float    target_f  = 0.0f;      // target frequency in Hz
-  float    glide_a   = 0.0f;      // per-sample exponential slew coefficient (1 = no glide)
-  float    gate      = 0.0f;      // de-click gain 0..1
-  int8_t   gate_dir  = 0;         // +1 attack, -1 release, 0 steady
-  uint32_t order     = 0;         // monotonic note id (oldest = smallest)
+  float   phase[kOscCount]      = {0, 0, 0};   // 0..1, free-running
+  float   inc[kOscCount]        = {0, 0, 0};   // current (glide-slewed) increments
+  float   target_inc[kOscCount] = {0, 0, 0};   // destination increments
+  float   layer_phase[2]        = {0, 0};      // octaver layers (+1/+2 oct)
+  float   layer_inc[2]          = {0, 0};
+  float   layer_target[2]       = {0, 0};
+  float   gate                  = 0.0f;        // de-click gain 0..1
+  int8_t  gate_dir              = 0;           // +1 attack, -1 release, 0 steady
+  float   glide_a               = 1.0f;        // per-sample slew coefficient (1 = none)
+  uint8_t note                  = 0;           // target base note
+  bool    has_played            = false;       // increments valid as a glide source
 };
 
-static Voice s_voices[kVoiceCount];
-static uint32_t s_note_seq = 0;
-static float s_last_played_freq = 0.0f;   // glide source frequency
+static Voice s_voice;
 
-static OscType s_osc = OscType::Square;
-static float s_glide_ms = 0.0f;
+// last-note-priority stack of held notes (top = sounding note)
+static constexpr int kStackSize = 16;
+static uint8_t s_stack[kStackSize];
+static int     s_stack_len = 0;
+
+static OscType s_osc_type[kOscCount]   = { OscType::Square, OscType::Square, OscType::Square };
+static int8_t  s_osc_offset[kOscCount] = { 0, 0, 0 };
+static float   s_glide_ms              = 0.0f;
+
+// FX state
+static int s_octaver_mode = 0;         // 0 off, 1 = +1, 2 = +2, 3 = both
+static int s_crush_bits   = 16;        // 2..16 (16 = clean)
+static int s_crush_hold   = 1;         // 1..64 samples (1 = off)
+static int s_hold_cnt     = 0;
+static float s_hold_val   = 0.0f;
 
 static constexpr float kAttackS  = 1.0f / (0.002f * (float)kSampleRate); // 2 ms
 static constexpr float kReleaseS = 1.0f / (0.010f * (float)kSampleRate); // 10 ms
-static constexpr float kVoiceGain = 0.16f;  // 6 voices sum to ~1.0 worst case
+static constexpr float kOscGain  = 0.20f;  // 3 oscs + 2 octaver layers sum to ~1.0
 
 static inline float midi_to_freq(float n) {
   return 440.0f * powf(2.0f, (n - 69.0f) / 12.0f);
 }
 
 void synth_init() {
-  for (auto &v : s_voices) v = Voice{};
-  s_osc = OscType::Square;
+  s_voice = Voice{};
+  s_stack_len = 0;
+  for (int i = 0; i < kOscCount; i++) {
+    s_osc_type[i]   = OscType::Square;
+    s_osc_offset[i] = 0;
+  }
   s_glide_ms = 0.0f;
-  s_note_seq = 0;
-  s_last_played_freq = 0.0f;
+  s_octaver_mode = 0;
+  s_crush_bits = 16;
+  s_crush_hold = 1;
+  s_hold_cnt = 0;
+  s_hold_val = 0.0f;
 }
 
 // ------------------------------------------------------------------
-void synth_set_osc(OscType t)     { s_osc = t; }
-void synth_set_glide_ms(float ms) { s_glide_ms = ms > 0.0f ? ms : 0.0f; }
-OscType synth_osc()               { return s_osc; }
-float synth_glide_ms()            { return s_glide_ms; }
-
-int synth_active_voices() {
-  int n = 0;
-  for (const auto &v : s_voices) if (v.active) n++;
-  return n;
-}
-
-uint8_t synth_playing_notes(uint8_t *out, int max) {
-  int n = 0;
-  for (const auto &v : s_voices) {
-    if (v.active && n < max) out[n++] = v.note;
+// per-osc destination increments for the current target note
+static void voice_update_targets() {
+  const float sr = (float)kSampleRate;
+  for (int o = 0; o < kOscCount; o++) {
+    int eff = (int)s_voice.note + (int)s_osc_offset[o];
+    if (eff < 0)   eff = 0;      // clamp below the audible MIDI range
+    if (eff > 127) eff = 127;
+    s_voice.target_inc[o] = midi_to_freq((float)eff) / sr;
   }
-  return (uint8_t)n;
-}
-
-// ------------------------------------------------------------------
-// voice allocation: free voice first, then quietest release, then oldest
-static Voice *find_voice() {
-  Voice *oldest = nullptr;
-  for (auto &v : s_voices) {
-    if (!v.active) return &v;              // free voice: ideal
-    if (!oldest || v.order < oldest->order) oldest = &v;
-  }
-  return oldest;                           // steal oldest (oldest-note rotation)
-}
-
-void synth_note_on(uint8_t note) {
-  if (note > 127) return;
-  Voice *v = find_voice();
-  if (!v) return;
-
-  float target = midi_to_freq((float)note);
-  v->note      = note;
-  v->target_f  = target;
-  v->phase_inc = target / (float)kSampleRate;
-  v->gate_dir  = 1;
-  if (v->gate <= 0.0f) v->gate = 0.0f;     // fresh voice: start silent
-  v->active    = true;
-  v->order     = ++s_note_seq;
-
-  if (s_glide_ms > 0.0f && s_last_played_freq > 0.0f) {
-    // portamento: start from the previous pitch, slew exponentially;
-    // tau = glide_ms/3 so we reach ~95% within the glide time
-    float tau = (s_glide_ms / 3000.0f);
-    v->glide_a = expf(-1.0f / (tau * (float)kSampleRate));
-    v->phase_inc = s_last_played_freq / (float)kSampleRate;
-  } else {
-    v->glide_a = 1.0f;
-  }
-  s_last_played_freq = target;
-}
-
-void synth_note_off(uint8_t note) {
-  for (auto &v : s_voices) {
-    if (v.active && v.note == note) {
-      v.gate_dir = -1;   // begins release ramp; freed when gate hits 0
+  // octaver layers copy the base note (no per-osc offsets) one/two
+  // octaves up — organ-style thickening, the plan's "octaver (2 oscs)"
+  for (int L = 0; L < 2; L++) {
+    if (s_octaver_mode & (1 << L)) {
+      int eff = (int)s_voice.note + 12 * (L + 1);
+      if (eff > 127) eff = 127;
+      s_voice.layer_target[L] = midi_to_freq((float)eff) / sr;
+    } else {
+      s_voice.layer_target[L] = 0.0f;
     }
   }
 }
 
-void synth_all_notes_off() {
-  for (auto &v : s_voices) {
-    if (v.active) v.gate_dir = -1;
+static float glide_coeff() {
+  // tau = glide_ms/3 so we reach ~95% within the glide time
+  float tau = s_glide_ms / 3000.0f;
+  return expf(-1.0f / (tau * (float)kSampleRate));
+}
+
+static void stack_remove(uint8_t note) {
+  for (int i = 0; i < s_stack_len; i++) {
+    if (s_stack[i] == note) {
+      for (int j = i; j < s_stack_len - 1; j++) s_stack[j] = s_stack[j + 1];
+      s_stack_len--;
+      return;
+    }
   }
+}
+
+// ------------------------------------------------------------------
+void synth_note_on(uint8_t note) {
+  if (note > 127) return;
+  Voice &v = s_voice;
+
+  stack_remove(note);                    // no duplicates in the stack
+  if (s_stack_len == kStackSize) {       // full: drop the oldest held note
+    for (int i = 1; i < kStackSize; i++) s_stack[i - 1] = s_stack[i];
+    s_stack_len--;
+  }
+  s_stack[s_stack_len++] = note;
+
+  v.note = note;
+  voice_update_targets();
+
+  if (s_glide_ms > 0.0f && v.has_played) {
+    // portamento: slew exponentially from the last sounded pitch; the
+    // oscillators keep their phase, only the increments move
+    v.glide_a = glide_coeff();
+  } else {
+    v.glide_a = 1.0f;
+    for (int o = 0; o < kOscCount; o++) v.inc[o] = v.target_inc[o];
+  }
+
+  if (v.gate <= 0.0f)      v.gate_dir = +1;   // attack from silence
+  else if (v.gate_dir < 0) v.gate_dir = +1;   // re-attack out of a release ramp
+  // else: legato over a sounding note — the gate stays open
+  v.has_played = true;
+}
+
+void synth_note_off(uint8_t note) {
+  Voice &v = s_voice;
+  bool was_top = (s_stack_len > 0 && s_stack[s_stack_len - 1] == note);
+  stack_remove(note);
+
+  if (s_stack_len == 0) {
+    if (was_top) v.gate_dir = -1;          // nothing held: release ramp
+    return;
+  }
+  if (!was_top) return;                    // releasing a lower key: no sonic change
+
+  // last-note-priority fallback: glide to the most recent still-held note
+  v.note = s_stack[s_stack_len - 1];
+  voice_update_targets();
+  if (s_glide_ms > 0.0f) {
+    v.glide_a = glide_coeff();
+  } else {
+    v.glide_a = 1.0f;
+    for (int o = 0; o < kOscCount; o++) v.inc[o] = v.target_inc[o];
+  }
+}
+
+void synth_all_notes_off() {
+  s_stack_len = 0;
+  if (s_voice.gate > 0.0f || s_voice.gate_dir > 0) s_voice.gate_dir = -1;
+}
+
+// ------------------------------------------------------------------
+void synth_set_osc_type(int osc, OscType type) {
+  if (osc < 0 || osc >= kOscCount) return;
+  if ((int)type > (int)OscType::Pulse) return;
+  s_osc_type[osc] = type;
+}
+
+void synth_set_osc_offset(int osc, int8_t semitones) {
+  if (osc < 0 || osc >= kOscCount) return;
+  if (semitones < kOffsetMin) semitones = kOffsetMin;
+  if (semitones > kOffsetMax) semitones = kOffsetMax;
+  if (s_osc_offset[osc] == semitones) return;
+  s_osc_offset[osc] = semitones;
+  // live edit: retune the sounding note immediately
+  voice_update_targets();
+}
+
+void synth_set_glide_ms(float ms) { s_glide_ms = ms > 0.0f ? ms : 0.0f; }
+
+// ------------------------------------------------------------------
+void synth_set_octaver(int mode) {
+  if (mode < 0) mode = 0;
+  if (mode > 3) mode = 3;
+  if (s_octaver_mode == mode) return;
+  s_octaver_mode = mode;
+  voice_update_targets();
+  // late-joining layers snap straight to pitch (a finished glide would
+  // otherwise leave their increments at 0 forever)
+  for (int L = 0; L < 2; L++) {
+    if (s_octaver_mode & (1 << L)) s_voice.layer_inc[L] = s_voice.layer_target[L];
+    else s_voice.layer_inc[L] = 0.0f;
+  }
+}
+int synth_octaver() { return s_octaver_mode; }
+
+void synth_set_crush_bits(int bits) {
+  if (bits < 2)   bits = 2;
+  if (bits > 16)  bits = 16;
+  s_crush_bits = bits;
+}
+int synth_crush_bits() { return s_crush_bits; }
+
+void synth_set_crush_hold(int hold) {
+  if (hold < 1)  hold = 1;
+  if (hold > 64) hold = 64;
+  s_crush_hold = hold;
+}
+int synth_crush_hold() { return s_crush_hold; }
+
+OscType synth_osc_type(int osc) {
+  return (osc >= 0 && osc < kOscCount) ? s_osc_type[osc] : OscType::Square;
+}
+int8_t synth_osc_offset(int osc) {
+  return (osc >= 0 && osc < kOscCount) ? s_osc_offset[osc] : (int8_t)0;
+}
+float synth_glide_ms() { return s_glide_ms; }
+
+int  synth_note_stack_size() { return s_stack_len; }
+bool synth_note_is_held(uint8_t note) {
+  for (int i = 0; i < s_stack_len; i++)
+    if (s_stack[i] == note) return true;
+  return false;
+}
+uint8_t synth_current_note() {
+  return s_stack_len > 0 ? s_stack[s_stack_len - 1] : (uint8_t)0xFF;
+}
+
+// output level of the last rendered block (post-FX peak, 0..1, with a
+// slow decay across blocks) — for the UI's VU meter
+static float s_level = 0.0f;
+float synth_level() { return s_level; }
+
+// ------------------------------------------------------------------
+// sequencer hooks
+void synth_seq_trigger(uint8_t root_note) {
+  Voice &v = s_voice;
+  v.note = root_note;
+  voice_update_targets();
+  if (s_glide_ms > 0.0f && v.has_played) {
+    v.glide_a = glide_coeff();               // glide from the last pitch
+  } else {
+    v.glide_a = 1.0f;
+    for (int o = 0; o < kOscCount; o++) v.inc[o] = v.target_inc[o];
+  }
+  // fresh step: open the gate from silence if closed; if it is already
+  // sounding (or mid-release) just make sure it is not releasing —
+  // no hard gate reset, so there is no click at the step boundary
+  v.gate_dir = +1;
+  v.has_played = true;
+}
+
+void synth_seq_release() {
+  if (s_stack_len == 0 && (s_voice.gate > 0.0f || s_voice.gate_dir > 0))
+    s_voice.gate_dir = -1;
 }
 
 // ------------------------------------------------------------------
@@ -141,46 +285,104 @@ static inline float pulse_sample(float phase, float duty, float dt) {
 
 // ------------------------------------------------------------------
 void synth_render(int16_t *out, size_t frames) {
-  const float sr = (float)kSampleRate;
-  const float duty = (s_osc == OscType::Pulse) ? 0.25f : 0.5f;
+  Voice &v = s_voice;
+  float peak = 0.0f;
 
   for (size_t n = 0; n < frames; n++) {
-    float acc = 0.0f;
-    for (auto &v : s_voices) {
-      if (!v.active) continue;
-
-      // gate / de-click ramp
-      if (v.gate_dir > 0) {
-        v.gate += kAttackS;
-        if (v.gate >= 1.0f) { v.gate = 1.0f; v.gate_dir = 0; }
-      } else if (v.gate_dir < 0) {
-        v.gate -= kReleaseS;
-        if (v.gate <= 0.0f) { v.gate = 0.0f; v.active = false; continue; }
-      }
-
-      // glide slew
-      if (v.glide_a < 1.0f) {
-        v.phase_inc += (v.target_f / sr - v.phase_inc) * (1.0f - v.glide_a);
-        if (fabsf(v.phase_inc - v.target_f / sr) < 1e-7f) v.glide_a = 1.0f;
-      }
-
-      float s;
-      if (s_osc == OscType::Saw) {
-        s = saw_sample(v.phase, v.phase_inc);
-      } else {
-        s = pulse_sample(v.phase, duty, v.phase_inc);
-      }
-
-      acc += s * v.gate;
-      v.phase += v.phase_inc;
-      if (v.phase >= 1.0f) v.phase -= 1.0f;
+    // gate / de-click ramp
+    if (v.gate_dir > 0) {
+      v.gate += kAttackS;
+      if (v.gate >= 1.0f) { v.gate = 1.0f; v.gate_dir = 0; }
+    } else if (v.gate_dir < 0) {
+      v.gate -= kReleaseS;
+      if (v.gate <= 0.0f) { v.gate = 0.0f; v.gate_dir = 0; }
     }
 
-    float o = acc * kVoiceGain;
-    if (o > 1.0f) o = 1.0f;
-    else if (o < -1.0f) o = -1.0f;
-    out[n] = (int16_t)(o * 32767.0f);
+    if (v.gate <= 0.0f && v.gate_dir == 0) {
+      // silent: keep the oscillators free-running (glide source for the
+      // next note) but skip the wave math
+      for (int o = 0; o < kOscCount; o++) {
+        v.phase[o] += v.inc[o];
+        if (v.phase[o] >= 1.0f) v.phase[o] -= 1.0f;
+      }
+      for (int L = 0; L < 2; L++) {
+        v.layer_phase[L] += v.layer_inc[L];
+        if (v.layer_phase[L] >= 1.0f) v.layer_phase[L] -= 1.0f;
+      }
+      out[n] = 0;
+      continue;
+    }
+
+    // glide slew (exponential in frequency = linear in increment space)
+    if (v.glide_a < 1.0f) {
+      const float k = 1.0f - v.glide_a;
+      bool done = true;
+      for (int o = 0; o < kOscCount; o++) {
+        v.inc[o] += (v.target_inc[o] - v.inc[o]) * k;
+        if (fabsf(v.inc[o] - v.target_inc[o]) < 1e-7f) v.inc[o] = v.target_inc[o];
+        else done = false;
+      }
+      for (int L = 0; L < 2; L++) {
+        v.layer_inc[L] += (v.layer_target[L] - v.layer_inc[L]) * k;
+        if (fabsf(v.layer_inc[L] - v.layer_target[L]) < 1e-7f) v.layer_inc[L] = v.layer_target[L];
+        else done = false;
+      }
+      if (done) v.glide_a = 1.0f;
+    }
+
+    float acc = 0.0f;
+    for (int o = 0; o < kOscCount; o++) {
+      const float dt = v.inc[o];
+      float s;
+      if (s_osc_type[o] == OscType::Saw) {
+        s = saw_sample(v.phase[o], dt);
+      } else {
+        s = pulse_sample(v.phase[o],
+                         s_osc_type[o] == OscType::Pulse ? 0.25f : 0.5f, dt);
+      }
+      acc += s;
+      v.phase[o] += dt;
+      if (v.phase[o] >= 1.0f) v.phase[o] -= 1.0f;
+    }
+
+    // octaver layers: copies of the base note one/two octaves up, in
+    // oscillator 1's waveform, gated with the voice
+    for (int L = 0; L < 2; L++) {
+      if (!(s_octaver_mode & (1 << L))) continue;
+      const float dt = v.layer_inc[L];
+      const float ph = v.layer_phase[L];
+      acc += (s_osc_type[0] == OscType::Saw)
+               ? saw_sample(ph, dt)
+               : pulse_sample(ph, s_osc_type[0] == OscType::Pulse ? 0.25f : 0.5f, dt);
+      v.layer_phase[L] += dt;
+      if (v.layer_phase[L] >= 1.0f) v.layer_phase[L] -= 1.0f;
+    }
+
+    float sm = acc * kOscGain * v.gate;
+
+    // bitcrusher: sample-hold then bit-depth quantization, post voice-sum
+    if (s_crush_hold > 1) {
+      if (s_hold_cnt-- <= 0) { s_hold_val = sm; s_hold_cnt = s_crush_hold; }
+      sm = s_hold_val;
+    }
+    if (s_crush_bits < 16) {
+      const float levels = (float)(1 << s_crush_bits);
+      float x = (sm + 1.0f) * 0.5f;             // to 0..1
+      if (x < 0.0f) x = 0.0f;
+      if (x > 1.0f) x = 1.0f;
+      x = floorf(x * levels) / (levels - 1.0f); // quantize
+      sm = x * 2.0f - 1.0f;                     // back to -1..1
+    }
+
+    const float ab = fabsf(sm);
+    if (ab > peak) peak = ab;
+    if (sm > 1.0f) sm = 1.0f;
+    else if (sm < -1.0f) sm = -1.0f;
+    out[n] = (int16_t)(sm * 32767.0f);
   }
+
+  // block peak -> VU level with a slow decay across blocks
+  s_level = (peak > s_level * 0.90f) ? peak : s_level * 0.90f;
 }
 
 } // namespace cardsynth

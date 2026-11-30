@@ -1,19 +1,64 @@
-// CardSynth Phase 2 — playable keyboard synth.
+// CardSynth Phase 3 — monophonic synth engine, piano input, PATCH page
+// and the 16-step sequencer. One note at a time (last-note priority);
+// the played key (or the per-pattern root) is the base the 3
+// oscillators sit on, and each sequencer step walks their offsets.
 //
-// Keyboard-as-piano (default octave C4 = 60):
-//   whites: Z X C V B N M , . /   -> C D E F G A B C D E
-//   sharps: S D   G H J   L ;     -> C# D# F# G# A# C# D#
-//   RIGHT arrow = octave +1, LEFT arrow = octave -1
-//   o  cycle oscillator: square / saw / pulse
-//   t  cycle glide: 0 / 20 / 50 / 100 / 200 ms  (glide Time; G is the F# note key)
-//   SPACE  master mute toggle (voices keep running)
-//   1..5   volume 24 / 48 / 96 / 160 / 255
+// PLAY page (piano, default octave C4 = 60):
+//   whites: Z X C V B N M   -> C D E F G A B
+//   sharps: S D   G H J   L -> C# D# F# G# A# C#
+//   D-pad (no fn needed): ';' up / '.' down / ',' left / '/' right
+//     PLAY:  left/right = octave -1/+1
+//     PATCH: up/down = offset -1/+1 st, left/right = -12/+12 st
+//     SEQ:   up/down = step offset -1/+1 st, left/right = step cursor
+//   (the ADV's fn+arrow arrows do the same thing)
+//   o         PLAY/PATCH: cycle type of the selected oscillator
+//             SEQ: cycle step scale 1/1 .. 1/16
+//   q         enter USB-MIDI host mode (USB serial is the boot default;
+//             a hardware reset returns to serial mode)
+//   t         cycle glide: 0 / 20 / 50 / 100 / 200 ms (PLAY/PATCH)
+//   TAB       cycle page: PLAY -> SEQ -> PATCH -> PLAY
+//   SPACE     PLAY: master mute / SEQ: run-stop
+//   1..5      PLAY: volume 24 / 48 / 96 / 160 / 255
+//   ESC       panic: all notes off (+ back to PLAY off-page)
+// PATCH page:
+//   1 / 2 / 3  select oscillator
+//   up / down  offset -1 / +1 semitone (left / right: -12 / +12)
+//   o / t      oscillator type / glide (same as on the PLAY page)
+// SEQ page:
+//   SPACE / ENTER   run-stop (starts from step 1)
+//   left / right    step cursor (1..16)
+//   up / down       offset of the selected osc at the cursor step +-1
+//   y / u           same offset -12 / +12
+//   r               toggle rest (mute) at the cursor step: the step
+//                   makes no sequencer sound (shown as ---)
+//   1 / 2 / 3       select oscillator (whose offsets are shown/edited)
+//   TAB / ESC       leave the page (ESC also panics)
+// SONG page (chain of up to 4 patterns, played in slot order):
+//   SPACE / ENTER   run-stop the song
+//   1..4 / , .      select slot
+//   ; / .           change the selected slot's pattern (-- = empty)
+//   o               loop on/off (off = stop at the end of the chain)
+//   w               save: all 10 patterns + patch/FX config + song -> NVS
+//   TAB / ESC       leave the page (ESC also panics)
+//   o               cycle step scale 1/1 .. 1/16 (default 1/16)
+//   - / =           tempo -/+ 1 BPM (with shift: -/+ 10)
+//   [ / ]           select pattern 1..10 (RAM slots; NVS in Phase 5)
+//   w               save: all patterns + patch/FX config + song -> NVS
+//   piano keys      set the pattern root (a held key overrides it live)
+//   TAB / ESC       leave the page (ESC also panics)
+// FX page:
+//   o               cycle octaver: off / +1 / +2 / +1+2
+//   up / down       crusher bit depth +-1 (shift: +-4), 16 = clean
+//   left / right    crusher sample-hold +-1 (shift: +-8)
+//   TAB / ESC       leave the page (ESC also panics)
 
 #include <M5Unified.h>
 #include <M5Cardputer.h>
 #include <Preferences.h>
 #include "audio_core.h"
 #include "synth_engine.h"
+#include "sequencer.h"
+#include "usb_midi.h"
 #include "diag.h"
 
 #include <Arduino.h>
@@ -39,16 +84,52 @@ static inline void phase(LoopPhase p) {
 struct KeyMap { char ch; int8_t semitone; };
 static const KeyMap kKeyMap[] = {
   { 'z', 0 },  { 'x', 2 },  { 'c', 4 },  { 'v', 5 },  { 'b', 7 },
-  { 'n', 9 },  { 'm', 11 }, { ',', 12 }, { '.', 14 }, { '/', 16 },
+  { 'n', 9 },  { 'm', 11 },
   { 's', 1 },  { 'd', 3 },  { 'g', 6 },  { 'h', 8 },  { 'j', 10 },
-  { 'l', 13 }, { ';', 15 },
+  { 'l', 13 },
+  // ',', '.', '/', ';' are NOT piano keys: they are bound to the D-pad
+  // (the ADV's arrows live behind fn, so the plain keys carry the
+  // D-pad instead). See handle_dpad().
 };
 static constexpr int kKeyMapCount = sizeof(kKeyMap) / sizeof(kKeyMap[0]);
 
-static int s_octave = 60;              // root MIDI note of the lowest white key
-static bool s_held[128] = {};
-static bool speaker_ok = false;
-static bool mute = false;
+static const char *kOscShort[3] = { "sq", "saw", "pul" };
+static const char *kOscNames[3] = { "square", "saw", "pulse" };
+
+static int    s_octave = 60;         // root MIDI note of the lowest white key
+static bool   s_held[kKeyMapCount] = {};    // physical piano key held
+static uint8_t s_held_note[kKeyMapCount] = {}; // note triggered by that key
+
+// ------------------------------------------------------------------
+// USB role: USB serial mode is the boot default (USB-Serial-JTAG monitor
+// and reflash available any time). 'q' enters USB-MIDI host mode
+// immediately (the port then belongs to the host stack until the next
+// hardware reset — the runtime host->serial direction is the one
+// transition that wedges the DWC2/USJ pair, so the reset is the way back).
+// ------------------------------------------------------------------
+enum UsbRole : uint8_t { USB_SERIAL = 0, USB_HOST = 1 };
+static uint8_t s_usb_role = USB_SERIAL;
+static bool s_usb_armed = false;         // usb_midi_go() already called
+
+// pages: PLAY / SEQ / PATCH / FX / SONG / USB
+enum Page : uint8_t {
+  PAGE_PLAY = 0, PAGE_SEQ = 1, PAGE_PATCH = 2, PAGE_FX = 3,
+  PAGE_SONG = 4, PAGE_USB = 5,
+};
+static uint8_t s_page = PAGE_PLAY;
+static int    s_sel_osc = 0;         // selected oscillator (0..2)
+static int    s_sel_step = 0;        // SEQ: cursor step (0..15)
+static int    s_sel_slot = 0;        // SONG: cursor slot (0..3)
+static bool   s_patch_dirty = true;
+static bool   s_seq_dirty = true;
+static bool   s_fx_dirty = true;
+static bool   s_song_dirty = true;
+static bool   s_play_dirty = true;
+static bool   s_usb_dirty = true;
+static uint32_t s_saved_at = 0;      // "SAVED" flash on the page header
+static uint32_t s_vol_flash = 0;     // brief VOL indicator in the header
+static bool   speaker_ok = false;
+static bool   mute = false;
 
 // keyboard ISR-storm detection: a healthy INT edge rate is a few dozen
 // per burst; an oscillating/stuck INT line produces hundreds per few ms
@@ -65,7 +146,7 @@ static const char *note_name(uint8_t m) {
 
 static void apply_volume(uint8_t v) {
   M5.Speaker.setVolume(v);
-  M5.Display.printf("[vol %u]", v);
+  s_vol_flash = millis();
 }
 
 void setup() {
@@ -83,7 +164,7 @@ void setup() {
   M5.Display.fillScreen(TFT_BLACK);
 
   M5.Display.setTextColor(TFT_GREENYELLOW, TFT_BLACK);
-  M5.Display.println("== CardSynth Phase 2: synth engine ==");
+  M5.Display.println("== CardSynth Phase 3: sequencer ==");
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
 
   // replay a watchdog dump saved before the previous reboot, then clear it
@@ -109,21 +190,242 @@ void setup() {
 
   speaker_ok = M5.Speaker.isEnabled();
   synth_init();
+  seq_init();
+  if (seq_nvs_load()) {
+    M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+    M5.Display.println("[nvs] patterns loaded");
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  }
   if (speaker_ok) {
     M5.Speaker.setVolume(48);
     bool ok = audio_core_start();
     M5.Display.printf("audio core: %s\n", ok ? "started" : "FAILED");
   }
+  bool usb_ok = usb_midi_start();
+  M5.Display.printf("usb-midi: %s\n", usb_ok ? "reader ready (q = MIDI host)" : "FAILED");
+  if (usb_ok) {
+    M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    M5.Display.println("q enters USB-MIDI host mode");
+    M5.Display.println("(plug Roland T-8/S-1 via USB-C,");
+    M5.Display.println("it needs its own power).");
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  }
+  // post-mortem of the last armed session (written to NVS on attach /
+  // detach / transport events, survives the reset back to serial mode)
+  {
+    UsbMidiSession sess;
+    if (usb_midi_last_session(&sess)) {
+      Serial.printf("[usb] last session: vid %04x pid %04x att=%d scan=%d if=%d alt=%d ep=%02x\n",
+                    sess.vid, sess.pid, sess.attached, sess.scan,
+                    sess.iface, sess.alt, sess.ep);
+      Serial.printf("[usb] last session: clk=%lu sta=%lu stp=%lu cont=%lu spp=%lu xerr=%lu new=%lu gone=%lu claimfail=%lu bpm=%d lock=%d\n",
+                    (unsigned long)sess.clocks, (unsigned long)sess.starts,
+                    (unsigned long)sess.stops, (unsigned long)sess.conts,
+                    (unsigned long)sess.spps, (unsigned long)sess.xfer_err,
+                    (unsigned long)sess.new_dev, (unsigned long)sess.gone,
+                    (unsigned long)sess.claim_fail, sess.bpm_x100, sess.locked);
+      M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+      M5.Display.printf("last: att=%d clk=%lu sta=%lu xerr=%lu\n",
+                        sess.attached, (unsigned long)sess.clocks,
+                        (unsigned long)sess.starts,
+                        (unsigned long)sess.xfer_err);
+      M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+    }
+  }
   M5.Display.println("Play: ZXCVB.. / SDGHJ.. (piano)");
-  M5.Display.println("o=osc t=glide arrows=octave");
-  M5.Display.println("SPACE=mute  1-5=volume");
+  M5.Display.println("o=osc t=glide TAB=cycle page");
+  M5.Display.println("dpad: ;=up .=dn ,=lt /=rt");
+  M5.Display.println("SPACE=mute  1-5=volume  ESC=panic");
   M5.Display.println();
 }
 
+// ------------------------------------------------------------------
+// page handling
+// ------------------------------------------------------------------
+static void enter_play_page() {
+  s_page = PAGE_PLAY;
+  s_play_dirty = true;
+  M5.Display.setTextScroll(true);
+  // re-attack keys still physically held but not sounding (they were
+  // pressed on the SEQ/PATCH pages, where live play is suppressed)
+  for (int i = 0; i < kKeyMapCount; i++) {
+    uint8_t n = s_held_note[i];
+    if (s_held[(uint8_t)kKeyMap[i].ch] && n <= 127 && !synth_note_is_held(n))
+      synth_note_on(n);
+  }
+}
+
+static void enter_seq_page() {
+  s_page = PAGE_SEQ;
+  s_seq_dirty = true;
+  M5.Display.setTextScroll(false);
+}
+
+static void enter_patch_page() {
+  s_page = PAGE_PATCH;
+  s_patch_dirty = true;
+  M5.Display.setTextScroll(false);
+}
+
+static void enter_fx_page() {
+  s_page = PAGE_FX;
+  s_fx_dirty = true;
+  M5.Display.setTextScroll(false);
+}
+
+static void enter_song_page() {
+  s_page = PAGE_SONG;
+  s_song_dirty = true;
+  M5.Display.setTextScroll(false);
+}
+
+static void enter_usb_page() {
+  s_page = PAGE_USB;
+  s_usb_dirty = true;
+  M5.Display.setTextScroll(false);
+}
+
+static void cycle_page() {
+  if (s_page == PAGE_PLAY) enter_seq_page();
+  else if (s_page == PAGE_SEQ) enter_patch_page();
+  else if (s_page == PAGE_PATCH) enter_fx_page();
+  else if (s_page == PAGE_FX) enter_song_page();
+  else if (s_page == PAGE_SONG) enter_usb_page();
+  else enter_play_page();
+}
+
+static void cycle_glide() {
+  static const float glides[5] = { 0, 20, 50, 100, 200 };
+  float cur = synth_glide_ms();
+  int next = 0;
+  for (int i = 0; i < 4; i++) if (cur == glides[i]) next = i + 1;
+  synth_set_glide_ms(glides[next]);
+  if (s_page == PAGE_PLAY) s_play_dirty = false;  // dynamic line self-updates
+  else s_patch_dirty = true;
+}
+
+static void cycle_osc_type() {
+  int t = ((int)synth_osc_type(s_sel_osc) + 1) % 3;
+  synth_set_osc_type(s_sel_osc, (OscType)t);
+  if (s_page == PAGE_PLAY) s_play_dirty = true;   // osc chip content
+  else s_patch_dirty = true;
+}
+
+static void edit_offset(int delta) {
+  int off = (int)synth_osc_offset(s_sel_osc) + delta;
+  if (off > kOffsetMax) off = kOffsetMax;
+  if (off < kOffsetMin) off = kOffsetMin;
+  synth_set_osc_offset(s_sel_osc, (int8_t)off);   // retunes live
+  s_patch_dirty = true;
+}
+
+static void panic() {
+  synth_all_notes_off();
+  memset(s_held, 0, sizeof(s_held));
+  Serial.println("[esc] all notes off");
+}
+
+// ------------------------------------------------------------------
+// USB role ('q'): see the comment block above UsbRole.
+static void usb_role_toggle() {
+  if (!s_usb_armed) {
+    s_usb_role = USB_HOST;
+    s_usb_armed = true;
+    usb_midi_go();
+    Serial.println("[usb] host stack armed (q)");
+    M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
+    M5.Display.printf("\n[usb] MIDI host armed (reset = serial)");
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+    return;
+  }
+  // already in host mode: a hardware reset is the way back
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.printf("\n[usb] reset to return to serial mode");
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+}
+
+// ------------------------------------------------------------------
+// SEQ page helpers
+static void seq_edit_offset(int delta) {
+  int off = (int)seq_step_offset(s_sel_step, s_sel_osc) + delta;
+  if (off > kOffsetMax) off = kOffsetMax;
+  if (off < kOffsetMin) off = kOffsetMin;
+  seq_set_step_offset(s_sel_step, s_sel_osc, (int8_t)off);
+  const int8_t back = seq_step_offset(s_sel_step, s_sel_osc);
+  const uint32_t addr = (uint32_t)(uintptr_t)seq_pattern_ptr()
+                        + (uint32_t)(s_sel_step * kOscCount + s_sel_osc);
+  Serial.printf("[seq] edit p%d s%02d osc%d @0x%08x %+d -> %+d (back %+d)%s\n",
+                seq_pattern() + 1, s_sel_step + 1, s_sel_osc + 1,
+                (unsigned)addr, delta, off, (int)back,
+                back == (int8_t)off ? "" : " !!!READBACK-MISMATCH!!!");
+  s_seq_dirty = true;
+}
+
+static void seq_cycle_scale() {
+  seq_set_scale((seq_scale() + 1) % 5);
+  s_seq_dirty = true;
+}
+
+static void seq_pattern_shift(int dir) {
+  int p = (seq_pattern() + dir + kPatternCount) % kPatternCount;
+  seq_set_pattern(p);
+  Serial.printf("[seq] pat -> p%d\n", p + 1);
+  s_seq_dirty = true;
+}
+
+static void seq_tempo(int delta) {
+  seq_set_bpm(seq_bpm() + (float)delta);
+  s_seq_dirty = true;
+}
+
+// save everything to NVS ('w' on the SEQ and SONG pages)
+static void save_all() {
+  bool ok = seq_nvs_save();
+  s_saved_at = millis();
+  s_seq_dirty = true;
+  s_song_dirty = true;
+  Serial.printf("[nvs] save %s\n", ok ? "ok" : "FAILED");
+  if (!ok) M5.Display.printf("[SAVE FAILED]");
+}
+
+// ------------------------------------------------------------------
+// D-pad: bound to plain ';' '.' ',' '/' (the ADV's physical arrows only
+// fire with fn held). Collapses into up/down/left/right regardless of page.
+struct Dpad { bool up, down, left, right; };
+
+static Dpad read_dpad(const Keyboard_Class::KeysState &st) {
+  Dpad d = { st.up, st.down, st.left, st.right };
+  for (auto c : st.word) {
+    if      (c == ';') d.up = true;
+    else if (c == '.') d.down = true;
+    else if (c == ',') d.left = true;
+    else if (c == '/') d.right = true;
+  }
+  return d;
+}
+
+// ------------------------------------------------------------------
+// input edge detection. The keyboard reports the full SET of currently
+// held keys on every change pass; acting on the raw set re-fires a key
+// that is merely still held whenever another key taps on an overlapping
+// pass (matrix bounce/ghosting flickers the set too). That produced the
+// reported offset flicker (0 <-> -1 <-> 0) and phantom edits. So: fire
+// only on rising edges of the dpad/word/tab/esc/enter state.
+static Dpad s_prev_dpad = { false, false, false, false };
+static char s_prev_word[16];
+static int  s_prev_word_n = 0;
+static bool s_prev_tab = false, s_prev_esc = false, s_prev_enter = false;
+
+static bool word_fresh(char c) {
+  for (int i = 0; i < s_prev_word_n; i++) if (s_prev_word[i] == c) return false;
+  return true;
+}
+
+// ------------------------------------------------------------------
 static void handle_keys() {
   // ISR-storm watch: compare INT edge count against the previous pass
-  uint32_t isr = 0, ev = 0, pass = 0;
-  M5Cardputer.Keyboard.readerStats(isr, ev, pass);
+  uint32_t isr = 0, ev = 0, pass = 0, ovf = 0;
+  M5Cardputer.Keyboard.readerStats(isr, ev, pass, ovf);
   diag_kbd_isr = isr;
   diag_kbd_ev = ev;
   uint32_t edge_rate = isr - s_last_kbd_isr;
@@ -144,89 +446,562 @@ static void handle_keys() {
   }
 
   if (!M5Cardputer.Keyboard.isChange()) return;
-  // piano keys: press/release edge detection per character
+
+  // piano keys: press/release edge detection per character. Releases
+  // must be tracked on every page (no stuck notes); presses play notes
+  // only on PLAY and set the pattern root on SEQ.
   for (int i = 0; i < kKeyMapCount; i++) {
     char ch = kKeyMap[i].ch;
     bool pressed = M5Cardputer.Keyboard.isKeyPressed(ch);
     if (pressed && !s_held[(uint8_t)ch]) {
       s_held[(uint8_t)ch] = true;
-      synth_note_on((uint8_t)(s_octave + kKeyMap[i].semitone));
+      s_held_note[i] = (uint8_t)(s_octave + kKeyMap[i].semitone);
+      if (s_page == PAGE_PLAY) synth_note_on(s_held_note[i]);
+      else if (s_page == PAGE_SEQ) {
+        seq_set_root(s_held_note[i]);
+        Serial.printf("[seq] root -> %s\n", note_name(s_held_note[i]));
+        s_seq_dirty = true;
+      }
     } else if (!pressed && s_held[(uint8_t)ch]) {
       s_held[(uint8_t)ch] = false;
-      synth_note_off((uint8_t)(s_octave + kKeyMap[i].semitone));
+      synth_note_off(s_held_note[i]);
     }
   }
 
   auto st = M5Cardputer.Keyboard.keysState();
 
-  // panic recovery: ESC kills every sounding voice and clears held keys
-  if (st.esc) {
-    synth_all_notes_off();
-    memset(s_held, 0, sizeof(s_held));
-    M5.Display.printf("[ALL NOTES OFF]");
-    Serial.println("[esc] all notes off");
+  // ---- compute edges (rising only) ----
+  const Dpad d_now = read_dpad(st);
+  Dpad d;
+  d.up    = d_now.up    && !s_prev_dpad.up;
+  d.down  = d_now.down  && !s_prev_dpad.down;
+  d.left  = d_now.left  && !s_prev_dpad.left;
+  d.right = d_now.right && !s_prev_dpad.right;
+  s_prev_dpad = d_now;
+
+  char fresh[16];                       // chars newly pressed this pass
+  int  fresh_n = 0;
+  for (auto c : st.word)
+    if (fresh_n < 16 && word_fresh(c)) fresh[fresh_n++] = c;
+  s_prev_word_n = 0;
+  for (auto c : st.word)
+    if (s_prev_word_n < 16) s_prev_word[s_prev_word_n++] = c;
+
+  const bool tab_e   = st.tab   && !s_prev_tab;   s_prev_tab   = st.tab;
+  const bool esc_e   = st.esc   && !s_prev_esc;   s_prev_esc   = st.esc;
+  const bool enter_e = st.enter && !s_prev_enter; s_prev_enter = st.enter;
+
+  if (s_page == PAGE_SEQ && fresh_n > 0) {
+    // diagnostics for the offset-flicker report: show what actually fires
+    char tmp[20]; int p = 0;
+    for (int i = 0; i < fresh_n && p < 18; i++) tmp[p++] = fresh[i];
+    tmp[p] = 0;
+    Serial.printf("[seq] keys: %s\n", tmp);
   }
+  if (tab_e) cycle_page();
 
-  // octave shift via arrow keys (fn+arrow or dedicated arrows)
-  if (st.right) { s_octave += 12; if (s_octave > 84) s_octave = 84; M5.Display.printf("[oct %s]", note_name((uint8_t)s_octave)); }
-  if (st.left)  { s_octave -= 12; if (s_octave < 24) s_octave = 24; M5.Display.printf("[oct %s]", note_name((uint8_t)s_octave)); }
+  // USB role toggle works on every page ('q' is unused elsewhere)
+  for (int i = 0; i < fresh_n; i++)
+    if (fresh[i] == 'q') usb_role_toggle();
 
-  for (auto c : st.word) {
-    if (c == 'o') {
-      int t = ((int)synth_osc() + 1) % 3;
-      synth_set_osc((OscType)t);
-      static const char *names[3] = { "square", "saw", "pulse" };
-      M5.Display.printf("[osc %s]", names[t]);
+  if (s_page == PAGE_SEQ) {
+    // ---- SEQ page ----
+    if (enter_e) { seq_user_run(!seq_running()); s_seq_dirty = true; }
+    for (int i = 0; i < fresh_n; i++) {
+      const char c = fresh[i];
+      if (c == '1') { s_sel_osc = 0; s_seq_dirty = true; }
+      if (c == '2') { s_sel_osc = 1; s_seq_dirty = true; }
+      if (c == '3') { s_sel_osc = 2; s_seq_dirty = true; }
+      if (c == 'o') seq_cycle_scale();
+      if (c == 'y') seq_edit_offset(-12);
+      if (c == 'u') seq_edit_offset(+12);
+      if (c == 'r') { seq_toggle_mute(s_sel_step); s_seq_dirty = true; }
+      if (c == '-' || c == '_') seq_tempo(st.shift ? -10 : -1);
+      if (c == '=' || c == '+') seq_tempo(st.shift ? +10 : +1);
+      if (c == '[') seq_pattern_shift(-1);
+      if (c == ']') seq_pattern_shift(+1);
+      if (c == 'w') save_all();
+      if (c == ' ') { seq_user_run(!seq_running()); s_seq_dirty = true; }
     }
-    if (c == 't') {
-      static const float glides[5] = { 0, 20, 50, 100, 200 };
-      float cur = synth_glide_ms();
-      int next = 0;
-      for (int i = 0; i < 4; i++) if (cur == glides[i]) next = i + 1;
-      synth_set_glide_ms(glides[next]);
-      M5.Display.printf("[glide %.0fms]", glides[next]);
+    if (d.right) { s_sel_step = (s_sel_step + 1) % kStepCount; Serial.printf("[seq] cur -> s%02d\n", s_sel_step + 1); s_seq_dirty = true; }
+    if (d.left)  { s_sel_step = (s_sel_step + kStepCount - 1) % kStepCount; Serial.printf("[seq] cur -> s%02d\n", s_sel_step + 1); s_seq_dirty = true; }
+    if (d.up)    seq_edit_offset(+1);
+    if (d.down)  seq_edit_offset(-1);
+    if (esc_e)   { panic(); enter_play_page(); }
+  } else if (s_page == PAGE_SONG) {
+    // ---- SONG page ----
+    for (int i = 0; i < fresh_n; i++) {
+      const char c = fresh[i];
+      if (c >= '1' && c <= '4') { s_sel_slot = c - '1'; s_song_dirty = true; }
+      if (c == 'o') { seq_song_set_loop(!seq_song_loop()); s_song_dirty = true; }
+      if (c == 'w') save_all();
+      if (c == ' ') { seq_user_song_run(!seq_song_playing()); s_song_dirty = true; }
     }
-    if (c == ' ') {
-      mute = !mute;
-      audio_core_set_running(!mute);
-      M5.Display.printf("[master %s]", mute ? "MUTE" : "ON");
+    if (enter_e) { seq_user_song_run(!seq_song_playing()); s_song_dirty = true; }
+    if (d.right) { s_sel_slot = (s_sel_slot + 1) & 3; s_song_dirty = true; }
+    if (d.left)  { s_sel_slot = (s_sel_slot + 3) & 3; s_song_dirty = true; }
+    if (d.up)    { seq_song_set_slot(s_sel_slot, (seq_song_get_slot(s_sel_slot) + 1) % (kPatternCount + 1)); s_song_dirty = true; }
+    if (d.down)  { seq_song_set_slot(s_sel_slot, (seq_song_get_slot(s_sel_slot) + kPatternCount) % (kPatternCount + 1)); s_song_dirty = true; }
+    if (esc_e)   { panic(); enter_play_page(); }
+  } else if (s_page == PAGE_PATCH) {
+    // ---- PATCH page ----
+    for (int i = 0; i < fresh_n; i++) {
+      const char c = fresh[i];
+      if (c == '1') { s_sel_osc = 0; s_patch_dirty = true; }
+      if (c == '2') { s_sel_osc = 1; s_patch_dirty = true; }
+      if (c == '3') { s_sel_osc = 2; s_patch_dirty = true; }
+      if (c == 'o') cycle_osc_type();
+      if (c == 't') cycle_glide();
     }
-    if (c == '1') apply_volume(24);
-    if (c == '2') apply_volume(48);
-    if (c == '3') apply_volume(96);
-    if (c == '4') apply_volume(160);
-    if (c == '5') apply_volume(255);
+    if (d.up)    edit_offset(+1);
+    if (d.down)  edit_offset(-1);
+    if (d.right) edit_offset(+12);
+    if (d.left)  edit_offset(-12);
+    if (esc_e)   { panic(); enter_play_page(); }
+  } else if (s_page == PAGE_FX) {
+    // ---- FX page ----
+    for (int i = 0; i < fresh_n; i++) {
+      const char c = fresh[i];
+      if (c == 'o') { synth_set_octaver((synth_octaver() + 1) & 3); s_fx_dirty = true; }
+    }
+    if (d.up)        { synth_set_crush_bits(synth_crush_bits() + (st.shift ? 4 : 1)); s_fx_dirty = true; }
+    if (d.down)      { synth_set_crush_bits(synth_crush_bits() - (st.shift ? 4 : 1)); s_fx_dirty = true; }
+    if (d.right)     { synth_set_crush_hold(synth_crush_hold()  + (st.shift ? 8 : 1)); s_fx_dirty = true; }
+    if (d.left)      { synth_set_crush_hold(synth_crush_hold()  - (st.shift ? 8 : 1)); s_fx_dirty = true; }
+    if (esc_e)       { panic(); enter_play_page(); }
+  } else {
+    // ---- PLAY page ----
+    if (esc_e) panic();
+
+    // octave shift: left/right
+    if (d.right) { s_octave += 12; if (s_octave > 84) s_octave = 84; }
+    if (d.left)  { s_octave -= 12; if (s_octave < 24) s_octave = 24; }
+
+    for (int i = 0; i < fresh_n; i++) {
+      const char c = fresh[i];
+      if (c == 'o') cycle_osc_type();
+      if (c == 't') cycle_glide();
+      if (c == ' ') {
+        mute = !mute;
+        audio_core_set_running(!mute);
+        M5.Display.printf("[master %s]", mute ? "MUTE" : "ON");
+      }
+      if (c == '1') apply_volume(24);
+      if (c == '2') apply_volume(48);
+      if (c == '3') apply_volume(96);
+      if (c == '4') apply_volume(160);
+      if (c == '5') apply_volume(255);
+    }
   }
 }
 
-static void draw_status() {
-  const AudioStats &st = audio_core_stats();
+// ------------------------------------------------------------------
+// PLAY page: home screen. Static frame (header, osc chips, hints) +
+// dynamic regions (big note, info column, sequencer strip, VU meter).
+// ------------------------------------------------------------------
+static void draw_osc_chip(int o) {
+  const int x = 4 + o * 78;
+  const bool sel = (o == s_sel_osc);
+  M5.Display.fillRect(x, 66, 74, 22, sel ? TFT_NAVY : TFT_BLACK);
+  M5.Display.drawRect(x, 66, 74, 22, sel ? TFT_WHITE : TFT_DARKGREY);
+  M5.Display.setCursor(x + 5, 72);
+  M5.Display.setTextColor(sel ? TFT_WHITE : TFT_GREENYELLOW,
+                          sel ? TFT_NAVY : TFT_BLACK);
+  M5.Display.printf("%d %-3s %+3dst", o + 1,
+                    kOscShort[(int)synth_osc_type(o)],
+                    (int)synth_osc_offset(o));
+}
 
-  // parameter line
-  M5.Display.fillRect(0, 40, M5.Display.width(), 20, TFT_BLACK);
-  M5.Display.setCursor(0, 40);
+static void draw_play_static() {
+  s_play_dirty = false;
+
+  M5.Display.fillScreen(TFT_BLACK);
+
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
-  static const char *osc_names[3] = { "square", "saw   ", "pulse " };
-  M5.Display.printf("osc %s glide %3.0fms oct %s",
-                    osc_names[(int)synth_osc()], synth_glide_ms(),
-                    note_name((uint8_t)s_octave));
+  M5.Display.setCursor(4, 4);
+  M5.Display.print("CardSynth");
 
-  // playing voices
-  M5.Display.fillRect(0, 52, M5.Display.width(), 12, TFT_BLACK);
-  M5.Display.setCursor(0, 52);
-  M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
-  uint8_t notes[16];
-  uint8_t n = synth_playing_notes(notes, 16);
-  M5.Display.printf("voices %d: ", n);
-  for (int i = 0; i < n; i++) M5.Display.printf("%s ", note_name(notes[i]));
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(0, 124);
+  M5.Display.print("TAB pages  o osc  t glide  SPACE mute");
 
-  // audio telemetry
-  M5.Display.fillRect(0, M5.Display.height() - 10, M5.Display.width(), 10, TFT_BLACK);
-  M5.Display.setCursor(0, M5.Display.height() - 10);
-  M5.Display.setTextColor(st.underruns ? TFT_ORANGE : TFT_WHITE, TFT_BLACK);
-  M5.Display.printf("load %.1f%% max %.1f%% underrun %u %s storm %u",
-                    st.load_pct, st.load_pct_max, st.underruns, mute ? "MUTE" : "RUN",
-                    (unsigned)diag_kbd_storm);
+  for (int o = 0; o < kOscCount; o++) draw_osc_chip(o);
+}
+
+static void draw_play_dynamic() {
+  char buf[32];
+
+  // big sounding note
+  M5.Display.fillRect(0, 18, 100, 44, TFT_BLACK);
+  const uint8_t cur = synth_current_note();
+  M5.Display.setTextSize(4);
+  M5.Display.setTextColor(cur != 0xFF ? TFT_GREEN : TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(4, 20);
+  M5.Display.print(cur != 0xFF ? note_name(cur) : "--");
+  M5.Display.setTextSize(1);
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(4, 54);
+  M5.Display.printf("held %d", synth_note_stack_size());
+
+  // info column
+  M5.Display.fillRect(96, 18, 144, 44, TFT_BLACK);
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(100, 20);
+  M5.Display.printf("OCT  %s", note_name((uint8_t)s_octave));
+  M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+  M5.Display.setCursor(100, 32);
+  if (synth_glide_ms() > 0.0f) M5.Display.printf("GLIDE %.0fms", synth_glide_ms());
+  else                         M5.Display.print("GLIDE off");
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(100, 44);
+  int n = 0;
+  buf[0] = 0;
+  if (synth_octaver() & 1) n += snprintf(buf + n, sizeof(buf) - n, "OCT+1");
+  if (synth_octaver() & 2) n += snprintf(buf + n, sizeof(buf) - n, "+2");
+  if (synth_crush_bits() < 16 || synth_crush_hold() > 1)
+    n += snprintf(buf + n, sizeof(buf) - n, " CRU%d/%d",
+                  synth_crush_bits(), synth_crush_hold());
+  M5.Display.print(n ? buf : "FX off");
+
+  // header right: transport / mute / volume flash / underrun warning
+  const AudioStats &ast = audio_core_stats();
+  M5.Display.fillRect(100, 0, 140, 13, TFT_BLACK);
+  M5.Display.setCursor(104, 4);
+  if (ast.underruns) {
+    M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
+    M5.Display.printf("un%u ", (unsigned)ast.underruns);
+  }
+  if (mute) {
+    M5.Display.setTextColor(TFT_RED, TFT_BLACK);
+    M5.Display.print("MUTE");
+  } else if (s_vol_flash && millis() - s_vol_flash < 1500) {
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  } else if (seq_song_playing()) {
+    M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+    M5.Display.printf("SONG %d/4%s", seq_song_pos() + 1, seq_song_loop() ? "*" : "");
+  } else if (seq_running()) {
+    M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+    M5.Display.printf("RUN p%d", seq_pattern() + 1);
+  } else if (s_usb_role == USB_HOST) {
+    // host mode armed ('q'): attach state lives on the SEQ page header
+    M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
+    M5.Display.print(usb_midi_attached() ? "MIDI" : "midi");
+  } else {
+    // serial mode (boot default; 'q' enters MIDI host)
+    M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    M5.Display.print("ser");
+  }
+
+  // sequencer strip: 16 cells, muted = dark red, playhead = yellow
+  M5.Display.fillRect(0, 92, 240, 12, TFT_BLACK);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(2, 94);
+  M5.Display.printf("P%d", seq_pattern() + 1);
+  const int ph = seq_playhead();
+  const bool run = seq_running();
+  for (int i = 0; i < kStepCount; i++) {
+    const int x = 24 + i * 13;
+    uint32_t c = TFT_DARKGREY;
+    if (seq_step_muted(i)) c = TFT_MAROON;
+    if (run && i == ph) c = TFT_YELLOW;
+    M5.Display.fillRect(x, 92, 11, 12, c);
+  }
+
+  // VU meter
+  M5.Display.fillRect(0, 110, 240, 6, TFT_BLACK);
+  float lv = synth_level();
+  if (lv > 1.0f) lv = 1.0f;
+  const int w = (int)(236.0f * lv);
+  if (w > 0) {
+    M5.Display.fillRect(2, 110, w, 6,
+                        lv < 0.6f ? TFT_GREEN : (lv < 0.85f ? TFT_YELLOW : TFT_RED));
+  }
+}
+
+// ------------------------------------------------------------------
+static void draw_play_status() {
+  if (s_play_dirty) draw_play_static();
+  draw_play_dynamic();
+}
+
+// ------------------------------------------------------------------
+// PATCH page (event-driven redraw, no scrolling)
+// ------------------------------------------------------------------
+static void draw_patch_page() {
+  s_patch_dirty = false;
+
+  M5.Display.fillScreen(TFT_BLACK);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(0, 0);
+  M5.Display.print("PATCH        TAB=play");
+
+  uint8_t cur = synth_current_note();
+
+  for (int o = 0; o < kOscCount; o++) {
+    const int y = 16 + o * 12;
+    const bool sel = (o == s_sel_osc);
+    M5.Display.fillRect(0, y - 2, M5.Display.width(), 12,
+                        sel ? TFT_NAVY : TFT_BLACK);
+    M5.Display.setCursor(4, y);
+    M5.Display.setTextColor(sel ? TFT_WHITE : TFT_GREENYELLOW,
+                            sel ? TFT_NAVY : TFT_BLACK);
+    int off = (int)synth_osc_offset(o);
+    if (cur != 0xFF) {
+      int eff = (int)cur + off;
+      if (eff < 0) eff = 0;
+      if (eff > 127) eff = 127;
+      M5.Display.printf("%d %-6s %+3d st -> %s", o + 1,
+                        kOscNames[(int)synth_osc_type(o)], off,
+                        note_name((uint8_t)eff));
+    } else {
+      M5.Display.printf("%d %-6s %+3d st", o + 1,
+                        kOscNames[(int)synth_osc_type(o)], off);
+    }
+  }
+
+  M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+  M5.Display.setCursor(0, 56);
+  M5.Display.printf("glide %3.0f ms", synth_glide_ms());
+
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(0, 70);
+  M5.Display.print("1-3 osc   o type   t glide");
+  M5.Display.setCursor(0, 80);
+  M5.Display.print("';' up  '.' dn  = +-1 st");
+  M5.Display.setCursor(0, 90);
+  M5.Display.print("',' lt  '/' rt  = +-12 st");
+}
+
+// ------------------------------------------------------------------
+// SEQ page (event-driven redraw; playhead refresh at 10 Hz while running)
+// ------------------------------------------------------------------
+static void draw_seq_page() {
+  s_seq_dirty = false;
+
+  M5.Display.fillScreen(TFT_BLACK);
+
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(0, 0);
+  // while a USB-MIDI master is attached, the displayed tempo is its
+  // measured one and the transport chip shows the sync state
+  const bool usb = usb_midi_attached();
+  const char *tr = "stp";
+  if (seq_running()) tr = usb ? "SYNC" : "RUN";
+  else if (usb) tr = "usb";
+  M5.Display.printf("SEQ p%d %s %3.0fbpm %s",
+                    seq_pattern() + 1, seq_scale_name(seq_scale()),
+                    seq_bpm(), tr);
+
+  const int ph = seq_playhead();
+  M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+  M5.Display.setCursor(0, 10);
+  if (ph >= 0) M5.Display.printf("s%02d ", ph + 1);
+
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.printf("root %s osc%d", note_name(seq_root()), s_sel_osc + 1);
+
+  // step grid: 2 rows x 8 cells of the selected oscillator's offsets
+  // (cell = 3 chars + 1 space = 24 px). navy bg = cursor, yellow = playhead
+  const int phc = ph;   // playhead step
+  for (int row = 0; row < 2; row++) {
+    for (int col = 0; col < 8; col++) {
+      const int step = row * 8 + col;
+      const int x = 4 + col * 24;
+      const int y = 28 + row * 14;
+      const bool sel = (step == s_sel_step);
+      const bool play = seq_running() && step == phc;
+      const bool muted = seq_step_muted(step);
+      M5.Display.fillRect(x, y - 2, 23, 12, sel ? TFT_NAVY : TFT_BLACK);
+      M5.Display.setCursor(x, y);
+      if (muted) {
+        M5.Display.setTextColor(sel ? TFT_WHITE : TFT_RED,
+                                sel ? TFT_NAVY : TFT_BLACK);
+        M5.Display.print("---");
+      } else {
+        M5.Display.setTextColor(play ? TFT_YELLOW
+                                     : (sel ? TFT_WHITE : TFT_GREENYELLOW),
+                                sel ? TFT_NAVY : TFT_BLACK);
+        M5.Display.printf("%+3d", (int)seq_step_offset(step, s_sel_osc));
+      }
+    }
+  }
+
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(0, 62);
+  M5.Display.print("spc/ent run   ,/. cursor ;. +-1st");
+  M5.Display.setCursor(0, 72);
+  M5.Display.print("y/u +-12  o scale  -/+ bpm");
+  M5.Display.setCursor(0, 82);
+  M5.Display.print("r rest  [/] pat  keys=root");
+}
+
+// ------------------------------------------------------------------
+// FX page (event-driven redraw, no scrolling)
+// ------------------------------------------------------------------
+static void draw_fx_page() {
+  s_fx_dirty = false;
+
+  M5.Display.fillScreen(TFT_BLACK);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(0, 0);
+  M5.Display.print("FX           TAB=page");
+
+  static const char *kOctName[4] = { "off", "+1", "+2", "+1 +2" };
+  M5.Display.setTextColor(TFT_GREENYELLOW, TFT_BLACK);
+  M5.Display.setCursor(0, 16);
+  M5.Display.printf("octaver  %s", kOctName[synth_octaver()]);
+
+  M5.Display.setTextColor(synth_crush_bits() < 16 ? TFT_GREENYELLOW : TFT_DARKGREY,
+                          TFT_BLACK);
+  M5.Display.setCursor(0, 30);
+  if (synth_crush_bits() < 16) M5.Display.printf("crusher %d bits", synth_crush_bits());
+  else                         M5.Display.print("crusher off");
+
+  M5.Display.setTextColor(synth_crush_hold() > 1 ? TFT_GREENYELLOW : TFT_DARKGREY,
+                          TFT_BLACK);
+  M5.Display.setCursor(0, 44);
+  if (synth_crush_hold() > 1) M5.Display.printf("hold    %d smpl", synth_crush_hold());
+  else                        M5.Display.print("hold    off");
+
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(0, 62);
+  M5.Display.print("o octaver   ;/. bits +-1");
+  M5.Display.setCursor(0, 72);
+  M5.Display.print(",/. hold +-1  (shift x4/x8)");
+}
+
+// ------------------------------------------------------------------
+// SONG page (event-driven redraw, no scrolling)
+// ------------------------------------------------------------------
+static void draw_song_page() {
+  s_song_dirty = false;
+
+  M5.Display.fillScreen(TFT_BLACK);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(0, 0);
+  M5.Display.print("SONG         TAB=page");
+  if (s_saved_at && millis() - s_saved_at < 2000) {
+    M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+    M5.Display.print(" SAVED");
+  }
+
+  // the 4 chain slots
+  for (int i = 0; i < 4; i++) {
+    const int x = 4 + i * 56;
+    const bool sel = (i == s_sel_slot);
+    M5.Display.fillRect(x, 14, 54, 12, sel ? TFT_NAVY : TFT_BLACK);
+    M5.Display.setCursor(x, 16);
+    M5.Display.setTextColor(sel ? TFT_WHITE : TFT_GREENYELLOW,
+                            sel ? TFT_NAVY : TFT_BLACK);
+    const int pat = seq_song_get_slot(i);
+    if (pat) M5.Display.printf("%d:p%d", i + 1, pat);
+    else     M5.Display.printf("%d:--", i + 1);
+  }
+
+  const int pos = seq_song_pos();
+  M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+  M5.Display.setCursor(0, 32);
+  M5.Display.printf("loop %s   pos %s", seq_song_loop() ? "on " : "off",
+                    pos >= 0 ? (String("slot ") + (pos + 1)).c_str() : "-");
+
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(0, 62);
+  M5.Display.print("spc/ent run  o loop  w save");
+  M5.Display.setCursor(0, 72);
+  M5.Display.print(",/. slot  ;/. pat  1-4 slot");
+}
+
+// ------------------------------------------------------------------
+// USB page: live USB-MIDI host diagnostics (the serial monitor is gone
+// while host mode owns the port, so this page is the debug channel)
+// ------------------------------------------------------------------
+static void draw_usb_page() {
+  s_usb_dirty = false;
+
+  M5.Display.fillScreen(TFT_BLACK);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(0, 0);
+  M5.Display.print("USB MIDI      TAB=page");
+
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(0, 12);
+  M5.Display.printf("role %s", s_usb_role == USB_HOST ? "HOST armed"
+                                                      : "serial (q=host)");
+
+  M5.Display.setCursor(0, 24);
+  if (usb_midi_attached()) {
+    M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+    M5.Display.printf("dev  ATTACH %04x:%04x", usb_midi_vid(), usb_midi_pid());
+  } else {
+    M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    if (usb_midi_vid())
+      M5.Display.printf("dev  gone  %04x:%04x", usb_midi_vid(), usb_midi_pid());
+    else
+      M5.Display.print("dev  none enumerated");
+  }
+
+  const uint8_t scan = usb_midi_diag::scan_status();
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(0, 36);
+  M5.Display.printf("enum new=%-3u gone=%-3u", usb_midi_diag::new_dev(),
+                    usb_midi_diag::gone());
+  M5.Display.setCursor(0, 48);
+  if (scan == 2)
+    M5.Display.printf("scan if=%d alt=%d ep=%02x mp=%d",
+                      usb_midi_diag::iface(), usb_midi_diag::alt(),
+                      usb_midi_diag::ep_addr(), usb_midi_diag::maxpkt());
+  else if (scan == 1)
+    M5.Display.print("scan: no MIDI iface!");
+  else
+    M5.Display.print("scan: -");
+
+  M5.Display.setCursor(0, 60);
+  M5.Display.printf("fails claim=%-3u xfer=%-3u", usb_midi_diag::attach_fail(),
+                    usb_midi_diag::xfer_errors());
+
+  M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+  M5.Display.setCursor(0, 76);
+  M5.Display.printf("clk=%-6u sta=%u stp=%u", usb_midi_diag::clocks(),
+                    usb_midi_diag::starts(), usb_midi_diag::stops());
+  M5.Display.setCursor(0, 88);
+  M5.Display.printf("cont=%u spp=%u", usb_midi_diag::conts(),
+                    usb_midi_diag::spps());
+
+  const int bpm = usb_midi_bpm_x100();
+  M5.Display.setTextColor(usb_midi_locked() ? TFT_GREEN : TFT_DARKGREY,
+                          TFT_BLACK);
+  M5.Display.setCursor(0, 104);
+  M5.Display.printf("bpm %3d.%02d  %s", bpm / 100, bpm % 100,
+                    usb_midi_locked() ? "LOCK" : "no lock");
+
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(0, 120);
+  M5.Display.print("q arm  reset=serial");
+}
+
+// ------------------------------------------------------------------
+static void draw_status() {
+  // boot hold: keep the splash / WDT dump readable for a moment
+  static bool s_boot_hold = true;
+  if (s_boot_hold) {
+    if (millis() < 2500) return;
+    s_boot_hold = false;
+    s_play_dirty = s_seq_dirty = s_patch_dirty = s_fx_dirty = s_song_dirty = true;
+  }
+
+  if (s_page == PAGE_PLAY) {
+    draw_play_status();
+  } else if (s_page == PAGE_SEQ) {
+    if (s_seq_dirty) draw_seq_page();
+  } else if (s_page == PAGE_FX) {
+    if (s_fx_dirty) draw_fx_page();
+  } else if (s_page == PAGE_SONG) {
+    if (s_song_dirty) draw_song_page();
+  } else if (s_page == PAGE_USB) {
+    draw_usb_page();   // live counters: refresh every pass
+  } else if (s_patch_dirty) {
+    draw_patch_page();
+  }
 }
 
 void loop() {
@@ -246,14 +1021,26 @@ void loop() {
   static uint32_t last_hb = 0;
   if (now - last_hb > 5000) {
     last_hb = now;
+    seq_tamper_check();
     const AudioStats &s = audio_core_stats();
-    uint32_t isr = 0, ev = 0, pass = 0;
-    M5Cardputer.Keyboard.readerStats(isr, ev, pass);
+    uint32_t isr = 0, ev = 0, pass = 0, ovf = 0;
+    M5Cardputer.Keyboard.readerStats(isr, ev, pass, ovf);
     bool tca_ok = M5.In_I2C.scanID(0x34);   // TCA8418 keyboard controller
     bool es_ok  = M5.In_I2C.scanID(0x18);   // ES8311 codec
-    Serial.printf("[hb] t=%lu voices=%d underrun=%u ui_gap=%u kbd isr=%u ev=%u pass=%u i2c tca=%d es=%d\n",
-                  (unsigned long)now, synth_active_voices(), s.underruns, (unsigned)max_gap,
-                  (unsigned)isr, (unsigned)ev, (unsigned)pass, (int)tca_ok, (int)es_ok);
+    Serial.printf("[hb] t=%lu held=%d seq=%s song=%s p%d s%d underrun=%u ui_gap=%u kbd isr=%u ev=%u pass=%u ovf=%u i2c tca=%d es=%d usb=att%d run%d lock%d bpm%d clk%u sta%u stp%u err%u\n",
+                  (unsigned long)now, synth_note_stack_size(),
+                  seq_running() ? "run" : "off",
+                  seq_song_playing() ? (seq_song_loop() ? "loop" : "play") : "off",
+                  seq_pattern() + 1, seq_playhead() + 1,
+                  s.underruns, (unsigned)max_gap,
+                  (unsigned)isr, (unsigned)ev, (unsigned)pass, (unsigned)ovf,
+                  (int)tca_ok, (int)es_ok,
+                  (int)usb_midi_attached(), (int)usb_midi_master_running(),
+                  (int)usb_midi_locked(), usb_midi_bpm_x100(),
+                  (unsigned)usb_midi_diag::clocks(),
+                  (unsigned)usb_midi_diag::starts(),
+                  (unsigned)usb_midi_diag::stops(),
+                  (unsigned)usb_midi_diag::xfer_errors());
   }
 
   static uint32_t last_kbd = 0;
@@ -272,9 +1059,17 @@ void loop() {
   phase(LP_KEYS);
   handle_keys();
 
+  // 'q' arms the USB-MIDI host stack (serial mode is the boot default,
+  // so the USB-Serial-JTAG monitor and reflash stay available any time)
+
   phase(LP_DRAW);
   static uint32_t last = 0;
-  if (millis() - last > 200) {
+  // faster refresh while something is playing (playhead / note / VU)
+  const bool playing = seq_running() || seq_song_playing();
+  const bool fast_page =
+      (s_page == PAGE_SEQ || s_page == PAGE_PLAY || s_page == PAGE_SONG ||
+       s_page == PAGE_USB);
+  if (millis() - last > (playing && fast_page ? 100 : 200)) {
     last = millis();
     draw_status();
   }

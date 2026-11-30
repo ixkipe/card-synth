@@ -4,6 +4,7 @@
 #include <M5Unified.h>
 #include <Preferences.h>
 #include "synth_engine.h"
+#include "sequencer.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -135,6 +136,10 @@ static void render_task(void *) {
     }
     uint64_t t0 = esp_timer_get_time();
     diag_render_tick(RP_FILL);
+    // sequencer clock: ~5.8 ms cadence from this task, far tighter than
+    // the UI loop. Due steps fire before the buffer render so the new
+    // offsets land in the same audio block.
+    seq_tick();
     fill_buffer(idx);
     uint64_t dt = esp_timer_get_time() - t0;
     float load = 100.0f * (float)dt / (float)buffer_time_us;

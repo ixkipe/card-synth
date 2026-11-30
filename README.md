@@ -1,0 +1,247 @@
+# CardSynth
+
+A monophonic synthesizer with a built-in 16-step sequencer for the
+[M5Stack Cardputer ADV](https://shop.m5stack.com/). One key press gives you
+a three-oscillator chord; the sequencer walks per-oscillator pitch offsets
+on top of the played note; an octaver and a bitcrusher finish the signal.
+Patterns save to flash; up to four can be chained into a song.
+
+> Spec: see `spec.md` · Development status: `PLAN.md` ·
+> Library patches: `PATCHES.md`
+
+---
+
+## Features
+
+- **Monophonic voice** — last-note priority, legato, exponential portamento
+  glide, 2 ms attack / 10 ms release de-click ramps
+- **3 oscillators per note** — square / sawtooth / pulse (PolyBLEP,
+  alias-free), each pitched −36…+36 semitones against the played note
+- **16-step sequencer** — per step: the pitch offset of each of the 3
+  oscillators (−36…+36) and a rest flag; step scale 1/1 … 1/16 (default 1/16)
+- **FX** — octaver (+1 / +2 octaves, organ-style copies) and bitcrusher
+  (bit depth 2–16 + sample-hold 1–64 samples)
+- **10 pattern slots** in flash (NVS) + patch/FX/song settings
+- **Song mode** — chain up to 4 patterns, optional loop
+- **USB-MIDI sync (IN)** — plug a Roland T-8/S-1 into the USB-C port and the
+  sequencer follows its clock: MIDI clock drives the tempo, START/STOP
+  drive the transport; your own tempo returns when the device disconnects
+
+---
+
+## Hardware
+
+- M5Stack **Cardputer ADV** (ESP32-S3, ES8311 codec)
+- Audio out: built-in speaker and 3.5 mm jack (same codec path — the jack
+  mirrors the speaker)
+- Sample rate 44.1 kHz, all internal SRAM, ~5 % CPU on the audio core
+
+---
+
+## Quick start
+
+1. Power on — the splash shows for a moment, then the **PLAY** page.
+2. Type on the bottom rows like a piano:
+   - Whites: <kbd>Z</kbd> <kbd>X</kbd> <kbd>C</kbd> <kbd>V</kbd> <kbd>B</kbd>
+     <kbd>N</kbd> <kbd>M</kbd> → C D E F G A B
+   - Sharps: <kbd>S</kbd> <kbd>D</kbd> <kbd>G</kbd> <kbd>H</kbd> <kbd>J</kbd>
+     <kbd>L</kbd> → C# D# F# G# A# C#
+3. <kbd>,</kbd> / <kbd>/</kbd> shift the octave down/up.
+4. <kbd>o</kbd> changes the waveform, <kbd>t</kbd> cycles glide time.
+5. <kbd>TAB</kbd> opens the other pages (SEQ, PATCH, FX, SONG).
+6. <kbd>SPACE</kbd> mutes; <kbd>ESC</kbd> is the panic key (all notes off).
+
+The played note is the **root**: all 3 oscillators sound their programmed
+interval above it. You hear one note at a time — releasing the last key
+falls back to the previous one still held (classic mono synth behavior).
+
+---
+
+## Pages
+
+<kbd>TAB</kbd> cycles: **PLAY → SEQ → PATCH → FX → SONG → PLAY**.
+<kbd>ESC</kbd> on any page stops all sound and returns to PLAY.
+
+### PLAY — live performance
+
+The home screen: big note display, oscillator chips, sequencer strip with
+playhead, and a VU meter.
+
+| Key | Action |
+|---|---|
+| piano keys | play (last-note priority) |
+| <kbd>,</kbd> / <kbd>/</kbd> | octave −1 / +1 |
+| <kbd>o</kbd> | waveform of the selected oscillator |
+| <kbd>t</kbd> | glide: off / 20 / 50 / 100 / 200 ms |
+| <kbd>SPACE</kbd> | master mute |
+| <kbd>1</kbd>–<kbd>5</kbd> | volume presets |
+| <kbd>TAB</kbd> | next page |
+
+The D-pad keys (<kbd>;</kbd> up, <kbd>.</kbd> down, <kbd>,</kbd> left,
+<kbd>/</kbd> right) work without fn on every page; the fn+arrow combos do
+the same. The volume level flashes briefly in the header when changed.
+
+### SEQ — pattern sequencer
+
+A 2×8 grid shows the pitch offsets of the **selected oscillator** at the
+16 steps; the playhead highlights the step currently sounding.
+
+| Key | Action |
+|---|---|
+| <kbd>SPACE</kbd> / <kbd>ENTER</kbd> | run / stop (starts at step 1) |
+| <kbd>,</kbd> / <kbd>/</kbd> | move the step cursor |
+| <kbd>;</kbd> / <kbd>.</kbd> | step offset −1 / +1 semitone |
+| <kbd>y</kbd> / <kbd>u</kbd> | step offset −12 / +12 |
+| <kbd>r</kbd> | toggle **rest** at the cursor step (shown `---`) |
+| <kbd>1</kbd>–<kbd>3</kbd> | select oscillator (whose row is shown/edited) |
+| <kbd>o</kbd> | step scale 1/1 … 1/16 (default 1/16) |
+| <kbd>-</kbd> / <kbd>=</kbd> | tempo −/+ 1 BPM (with shift: ±10), 20–300 |
+| <kbd>[</kbd> / <kbd>]</kbd> | select pattern 1–10 |
+| <kbd>w</kbd> | save everything to flash |
+| piano keys | set the pattern **root** (used when no key is held) |
+
+Playing while stopped: nothing sounds until you run the pattern or hold a
+piano key (the held key then becomes the live root). A rest step makes no
+sequencer sound; a held key still sounds through it.
+
+### PATCH — voice editing
+
+| Key | Action |
+|---|---|
+| <kbd>1</kbd>–<kbd>3</kbd> | select oscillator |
+| <kbd>;</kbd> / <kbd>.</kbd> | offset −1 / +1 semitone |
+| <kbd>,</kbd> / <kbd>/</kbd> | offset −12 / +12 |
+| <kbd>o</kbd> | waveform of the selected oscillator |
+| <kbd>t</kbd> | glide time |
+
+All edits apply to the sounding note immediately.
+
+### FX — effects
+
+| Key | Action |
+|---|---|
+| <kbd>o</kbd> | octaver: off → +1 → +2 → +1+2 |
+| <kbd>;</kbd> / <kbd>.</kbd> | bitcrusher depth ±1 bit (shift ±4); 16 = clean |
+| <kbd>,</kbd> / <kbd>/</kbd> | sample-hold ±1 (shift ±8); 1 = off |
+
+Inactive FX show dimmed.
+
+### SONG — pattern chains
+
+Chain up to 4 patterns; they play back-to-back in slot order, skipping
+empty slots. Each pattern keeps its own root and rests.
+
+| Key | Action |
+|---|---|
+| <kbd>SPACE</kbd> / <kbd>ENTER</kbd> | run / stop the song |
+| <kbd>1</kbd>–<kbd>4</kbd> or <kbd>,</kbd> / <kbd>/</kbd> | select slot |
+| <kbd>;</kbd> / <kbd>.</kbd> | slot's pattern −/+ (`--` = empty) |
+| <kbd>o</kbd> | loop on/off (off = stop at the end of the chain) |
+| <kbd>w</kbd> | save everything to flash |
+
+While the song runs, the pattern selection on the SEQ page follows
+playback — editing edits what you hear.
+
+---
+
+## USB-MIDI sync (Roland T-8 / S-1)
+
+The Cardputer's USB-C port acts as a **USB host** (MIDI IN only — no MIDI
+OUT, no THRU). A connected USB-MIDI master takes over tempo and transport:
+
+| Master sends | CardSynth does |
+|---|---|
+| MIDI clock (24/quarter) | the sequencer steps on the master's clock; one step = 6 clocks per 16th at scale 1/16 (scaled for other step scales) |
+| START | the pattern (or the armed song chain) plays from step 1 |
+| STOP | playback stops; notes are released |
+| SPP + CONTINUE | playback resumes at that song position |
+
+- **Tempo display**: while a master is connected, the SEQ header shows its
+  measured tempo (the header transport chip reads `SYNC` / `usb`); your own
+  tempo setting is untouched underneath and comes back on disconnect.
+- **Join**: <kbd>SPACE</kbd> on the SEQ (or SONG) page while the master runs
+  joins it on the next step boundary; while the master is stopped it arms —
+  playback starts on the master's next START.
+- **Fallback**: unplug the master (or it dies) → the internal clock takes
+  over automatically.
+The master needs **its own power** (batteries): the ESP32-S3 cannot supply
+VBUS to the port.
+- **Role switch**: USB **serial** mode is the boot default — the
+  USB-Serial-JTAG monitor and reflashing stay available any time. Press
+  <kbd>q</kbd> to enter USB-MIDI host mode (the port then belongs to the
+  host stack; a hardware reset returns to serial mode).
+- **Boot**: with the host armed, plug the Roland in any time — the reader
+  claims it within a fraction of a second of enumeration (a master whose
+  IN pipe nobody drains gives up sending, confirmed on the T-8).
+
+Implementation notes: raw IDF `usb_host` client (not TinyUSB's `tuh_midi` —
+it only claims class 0x01 interfaces, while the Roland T-8/S-1 present MIDI
+streaming as vendor class 0xFF/subclass 0x03); bulk IN preferred over
+interrupt (T-8 alt 0 vs alt 1); USB-MIDI event packets expanded and fed to
+a byte parser (running status/sysex-safe); tempo measured with a smoothed
+clock-interval lock. Ported from the proven RG-808 reader; the pure logic
+is unit-tested on the PC (`tools\test-usbmidi.ps1`).
+
+---
+
+## Saving
+
+<kbd>w</kbd> (SEQ or SONG page) writes **all 10 patterns** (offsets, rests,
+roots) plus tempo, scale, oscillator types/offsets, glide, FX settings and
+the song chain to flash. The header flashes **SAVED**. Saving is manual to
+spare the flash; everything loads automatically at boot.
+
+---
+
+## Building & flashing
+
+Toolchain: `arduino-cli` with **esp32 core 3.3.13** and the
+M5Unified / M5GFX / M5Cardputer libraries (M5Cardputer 1.2.0 carries local
+patches — see `PATCHES.md`; they are required for the keyboard to survive
+fast playing).
+
+```bash
+# unit tests (pure MIDI logic, runs on the PC)
+powershell tools\test-usbmidi.ps1
+
+# compile
+arduino-cli compile --fqbn esp32:esp32:m5stack_cardputer:USBMode=hwcdc firmware/cardsynth
+
+# flash (replace COM5 with the device's port)
+arduino-cli upload -p COM5 --fqbn esp32:esp32:m5stack_cardputer:USBMode=hwcdc firmware/cardsynth
+```
+
+`USBMode=hwcdc` + CDC disabled keeps the port in USB-Serial-JTAG device
+mode at boot (serial monitor + reflash any time); pressing <kbd>q</kbd> on
+the device switches it into USB host mode for MIDI sync (reset returns to
+serial).
+
+Connect a USB-C cable, run a serial monitor at **115200 baud** for the
+heartbeat telemetry (every 5 s: voice state, sequencer state, underruns,
+keyboard health, USB-MIDI counters).
+
+---
+
+## Troubleshooting
+
+- **Keyboard died during fast playing** — recovered automatically: the
+  firmware detects the TCA8418 controller's stuck-interrupt state
+  ("ISR storm") and re-inits it; the on-screen held notes are cleared.
+  The `ovf` counter in the heartbeat shows flash-wear-irrelevant FIFO
+  overflows; `storm` counts recoveries.
+- **Device rebooted by itself** — the software watchdog reset it after a
+  UI/audio stall (3 s). The reason is saved to flash before the reboot and
+  printed at boot (`[prev WDT]`), both on screen and to serial.
+- **`un#` in the header** — audio stream gaps (render task starved).
+  Should stay 0; if it climbs, report it.
+- **No sound** — check <kbd>SPACE</kbd> mute (header shows MUTE), volume
+  presets 1–5, and that the sequencer (if running) isn't all rests.
+
+---
+
+## Status
+
+Phases 0–5 complete (engine, sequencer, FX, persistence, song mode); Phase 7
+(USB-MIDI sync) implemented and unit-tested on the PC, pending the on-device
+Roland T-8/S-1 link test. Remaining: Phase 6 (gain staging, transition
+polish, battery check).

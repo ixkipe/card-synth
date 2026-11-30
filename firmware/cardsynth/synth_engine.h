@@ -1,7 +1,9 @@
 #pragma once
-// CardSynth synth engine: 6 truly-polyphonic voices, polyBLEP
-// square/saw/pulse oscillators, exponential portamento glide and
-// fixed short de-click ramps. No envelope, no filter, no LFO (per spec).
+// CardSynth synth engine: MONOPHONIC voice, last-note-priority note
+// stack, three simultaneous polyBLEP oscillators (square / saw / pulse)
+// each pitched -36/+36 semitones relative to the played note, exponential
+// portamento glide and fixed short de-click ramps. No envelope, no
+// filter, no LFO (per spec).
 
 #include <stddef.h>
 #include <stdint.h>
@@ -10,21 +12,53 @@ namespace cardsynth {
 
 enum class OscType : uint8_t { Square = 0, Saw = 1, Pulse = 2 };
 
-constexpr int kVoiceCount = 6;
+constexpr int kOscCount  = 3;
+constexpr int kOffsetMin = -36;
+constexpr int kOffsetMax = +36;
 
 void synth_init();
 
+// mono note handling: last-note priority — the newest held note sounds;
+// releasing it falls back to the most recent still-held note; releasing
+// the last one triggers the release ramp
 void synth_note_on(uint8_t midi_note);
 void synth_note_off(uint8_t midi_note);
 void synth_all_notes_off();
 
-void synth_set_osc(OscType t);
+// patch parameters: per-osc type + semitone offset, global glide.
+// Offsets and types apply to the sounding note immediately (live edit).
+void synth_set_osc_type(int osc, OscType type);
+void synth_set_osc_offset(int osc, int8_t semitones);
 void synth_set_glide_ms(float ms);
 
-OscType synth_osc();
+OscType synth_osc_type(int osc);
+int8_t  synth_osc_offset(int osc);
 float   synth_glide_ms();
-int     synth_active_voices();
-uint8_t synth_playing_notes(uint8_t *out_notes, int max); // for UI
+
+// note-stack state (for the UI / heartbeat)
+int     synth_note_stack_size();               // number of held notes
+bool    synth_note_is_held(uint8_t midi_note); // note present in the stack
+uint8_t synth_current_note();                  // sounding note, 0xFF when none
+
+// sequencer hooks: (re)trigger the voice at the given root note with the
+// current per-osc offsets (called each sequencer step from the clock
+// context), and release the gate when the pattern stops. Independent of
+// the live-key note stack: a held key still wins as the root.
+void synth_seq_trigger(uint8_t root_note);
+void synth_seq_release();
+
+// FX (post voice-sum): octaver adds up to two oscillators copying the
+// base note one/two octaves up; bitcrusher = bit depth + sample-hold.
+void synth_set_octaver(int mode);      // 0 off, 1 = +1, 2 = +2, 3 = both
+int  synth_octaver();
+void synth_set_crush_bits(int bits);   // 2..16 (16 = clean)
+int  synth_crush_bits();
+void synth_set_crush_hold(int hold);   // 1..64 samples (1 = off)
+int  synth_crush_hold();
+
+// post-FX output level of the last rendered block (0..1, decayed), for
+// the UI's VU meter
+float synth_level();
 
 // render one block of mono int16 samples (called by the audio task)
 void synth_render(int16_t *out, size_t frames);

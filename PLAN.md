@@ -41,31 +41,31 @@ Spec: see `spec.md`. Scope locked: **no filter, no ADSR, no LFO; bitcrusher + oc
 - [x] Headroom measured at 44.1 kHz: one sinf/sample voice = **4.1% load (max 4.7%), 0 underruns**
 - Deliverable: stable audio pipeline — done
 
-### Phase 2 — Mono synth engine (rework; ~3–4 days)
+### Phase 2 — Mono synth engine (rework; ~3–4 days) ✅
 - [x] PolyBLEP square / saw / pulse oscillators (built in the poly phase, reused)
 - [x] De-click ramps, glide, last-note-priority mono voice (rework from 6-voice poly)
-- [ ] 3-oscillator voice: per-osc semitone offset −36/+36, static offsets editable live
-- [ ] Patch page UI: osc select (1/2/3), offset edit, osc type, glide
+- [x] 3-oscillator voice: per-osc semitone offset −36/+36, static offsets editable live
+- [x] Patch page UI: osc select (1/2/3), offset edit, osc type, glide
 - [x] Keyboard-as-piano live input (single key at a time)
 - [x] Freeze safety nets: TCA8418 FIFO patch, ISR-storm auto-recovery, core-0 watchdog (NVS dump + boot replay)
 - Deliverable: playable mono synth — one key produces a 3-osc chord
 
-### Phase 3 — Sequencer (~1 week)
-- [ ] Internal clock with tempo control (clock source designed swappable)
-- [ ] 16 steps × 3 per-osc offsets; step resolutions 1/1 … 1/16 (default 1/16)
-- [ ] Step edit UI (select step, select osc, edit offset); per-pattern root note
-- [ ] Pattern select, play/stop; sequencer walks osc offsets over the held/root note
+### Phase 3 — Sequencer (~1 week) ✅
+- [x] Internal clock with tempo control (clock source designed swappable)
+- [x] 16 steps × 3 per-osc offsets; step resolutions 1/1 … 1/16 (default 1/16)
+- [x] Step edit UI (select step, select osc, edit offset); per-pattern root note
+- [x] Pattern select, play/stop; sequencer walks osc offsets over the held/root note
 - Deliverable: standalone groovebox
 
-### Phase 4 — FX: bitcrusher + octaver (2–3 days)
-- [ ] Bitcrusher: bit depth + sample-hold, post voice-sum
-- [ ] Octaver: +1 / +2 octave copies of the voice (off / +1 / +2 / both)
-- [ ] FX page: crusher amount, octaver mode
+### Phase 4 — FX: bitcrusher + octaver (2–3 days) ✅
+- [x] Bitcrusher: bit depth + sample-hold, post voice-sum
+- [x] Octaver: +1 / +2 octave copies of the voice (off / +1 / +2 / both)
+- [x] FX page: crusher amount, octaver mode
 - Deliverable: full signal chain
 
-### Phase 5 — Persistence + song mode (~4 days)
-- [ ] 10 pattern slots in NVS (16 steps × 3 int8 offsets + meta each)
-- [ ] Song chain of up to 4 patterns, loop mode
+### Phase 5 — Persistence + song mode (~4 days) ✅
+- [x] 10 pattern slots in NVS (16 steps × 3 int8 offsets + meta each)
+- [x] Song chain of up to 4 patterns, loop mode
 - Deliverable: everything except MIDI is feature-complete
 
 ### Phase 6 — Polish (3–5 days)
@@ -73,14 +73,38 @@ Spec: see `spec.md`. Scope locked: **no filter, no ADSR, no LFO; bitcrusher + oc
 - [ ] Pop-free transitions, sequencer boundary clicks
 - [ ] Battery drain check
 
-### Phase 7 — MIDI sync integration (final stage, ~1 week + spike)
-- [ ] USB OTG host spike with Roland T-8/S-1 (sketch ready at `spike/usb_host_spike/`)
-- [ ] USB host MIDI class driver (clock + start/stop parse)
-- [ ] Clock slave + transport, step re-anchoring on stop, auto fallback to internal clock
-- Deliverable: syncs with T-8/S-1, or documented fallback decision
+### Phase 7 — MIDI sync integration (final stage)
+Approach ported from the proven RG-808 USB-MIDI reader (raw class-driver on
+the host stack, not TinyUSB's `tuh_midi` — its `midih_open` only claims
+class 0x01 interfaces, while the Roland T-8/S-1 present the MIDI streaming
+interface as vendor class 0xFF/subclass 0x03, confirmed in RG-808 probe logs).
+- [ ] `usb_midi` module: IDF `usb_host` client (raw, port of RG-808 `usbmidi.c`
+      + `midi.c` semantics): scan config descriptor for MIDI streaming
+      (subclass 0x03), claim interface + alt setting, prefer bulk IN over
+      interrupt (T-8: alt 0 bulk / alt 1 interrupt), drain the IN endpoint
+      from the moment of enumeration (a master whose IN pipe nobody drains
+      fills its buffer and gives up — confirmed on the T-8), expand 4-byte
+      USB-MIDI event packets, feed a MIDI byte parser (running status, sysex,
+      realtime interleave, SPP), measure tempo (24 clocks/quarter, smoothed),
+      queue transport events (CLOCK/START/STOP/CONTINUE) to the render task.
+- [ ] Sequencer external clock: steps fire per `96/scaleDen` clocks after the
+      master's first clock post-START; STOP stops; SPP+CONTINUE re-positions
+      (pattern: spp/step16ths mod 16; song: jump into the chain); auto
+      fallback to internal clock on detach; SPACE joins a running master on
+      the next step boundary; displayed tempo is borrowed from the master
+      while synced.
+- [ ] Host-side unit tests (pure parts: parser, packet expansion, endpoint
+      pick policy) via `tools/test-usbmidi.ps1` (g++, mirrors RG-808
+      `--test-usbmidi` / `--test-midi`).
+- [ ] Build config: `USBMode=hwcdc` + `CDCOnBoot=Disabled` (OTG host claims
+      the internal PHY; USB-Serial-JTAG dies at runtime, so diagnostics go to
+      the LCD; host mode arms 5 s after boot or on any key, keeping the flash
+      window open).
+- Deliverable: syncs with T-8/S-1 (MIDI IN only per spec; master needs its
+  own power — the S3 cannot supply VBUS)
 
 ## Timeline estimate
 ~4–5 weeks remaining (Phases 2–7). Playable mono synth after Phase 2; sequenced after Phase 3.
 
 ## Status
-2026-11-30: Spec changed to monophonic (3 oscs, per-osc sequenced offsets, octaver). Plan rewritten. Phases 0–1 complete; Phase 2 rework pending. CPU headroom is a non-issue: 3 oscs + octaver (2 oscs) + bitcrusher ≈ well under 10% of core 1.
+2026-11-30: Spec changed to monophonic (3 oscs, per-osc sequenced offsets, octaver). Plan rewritten. Phases 0–5 complete; Phase 6 (polish) next, then Phase 7 (MIDI). CPU headroom is a non-issue: 3 oscs + octaver (2 oscs) + bitcrusher ≈ well under 10% of core 1.

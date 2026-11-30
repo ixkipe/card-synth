@@ -1,0 +1,557 @@
+#include "sequencer.h"
+
+#include "synth_engine.h"
+#include "audio_core.h"
+#include "usb_midi.h"
+
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+
+#include <Preferences.h>
+#include <string.h>
+#include <Arduino.h>   // Serial (tamper report)
+
+namespace cardsynth {
+
+// ------------------------------------------------------------------
+// state
+// ------------------------------------------------------------------
+struct Pattern {
+  int8_t   offsets[kStepCount][kOscCount];  // per-step, per-osc semitones
+  uint16_t mute;                            // bit per step: rest (no sound)
+  uint8_t  root;                            // root when no key is held
+};
+
+static Pattern s_patterns[kPatternCount];
+static Pattern s_shadow[kPatternCount];   // pristine copy: tamper detection
+
+static void shadow_sync(int idx) { s_shadow[idx] = s_patterns[idx]; }
+static int  s_pattern = 0;
+static int  s_scale   = 4;                  // 1/16 (default per spec)
+static float s_bpm    = 120.0f;
+static bool s_running = false;
+
+static int     s_step     = 0;              // next step to fire
+static int     s_playhead = -1;             // last fired step (for the UI)
+static uint64_t s_next_us = 0;              // esp_timer us of the next step
+// 64-bit state is touched from two tasks (UI setters vs render-task
+// clock); this spinlock only guards the 64-bit timing words
+static portMUX_TYPE s_seq_mux = portMUX_INITIALIZER_UNLOCKED;
+
+// ------------------------------------------------------------------
+// USB-MIDI slave mode (Phase 7): while a master drives us (s_ext), the
+// steps fire on its timing clocks and the internal clock is frozen.
+// The master's first clock after START/CONTINUE marks the start of the
+// arming step; each subsequent boundary lands after 6 clocks per 16th
+// (scaled: one step = 16/scaleDen MIDI 16ths = 6*16/scaleDen clocks).
+// ------------------------------------------------------------------
+static bool s_ext = false;                  // master drives the steps now
+static bool s_first_clock = false;          // arm: next clock fires the step
+static int  s_clk = 0;                      // clocks since the last boundary
+
+// song mode: chain of up to 4 patterns (0 = empty slot, 1..10 = pattern)
+static uint8_t s_song[4]     = {0, 0, 0, 0};
+static bool    s_song_loop   = false;
+static bool    s_song_mode   = false;       // playing the song (vs one pattern)
+static int     s_song_pos    = -1;          // current song slot
+
+static const int        kScaleDen[5]  = { 1, 2, 4, 8, 16 };
+static const char *const kScaleName[5] = { "1/1", "1/2", "1/4", "1/8", "1/16" };
+
+void seq_init() {
+  for (int i = 0; i < kPatternCount; i++) {
+    memset(&s_patterns[i], 0, sizeof(Pattern));
+    s_patterns[i].root = 60;                 // C4 default root
+    shadow_sync(i);
+  }
+  s_pattern = 0;
+  s_scale = 4;
+  s_bpm = 120.0f;
+  s_running = false;
+  s_song_mode = false;
+  s_song_pos = -1;
+  for (int i = 0; i < 4; i++) s_song[i] = 0;
+  s_song_loop = false;
+  s_next_us = 0;
+  s_ext = false;
+  s_first_clock = false;
+  s_clk = 0;
+}
+
+// ------------------------------------------------------------------
+static uint64_t step_duration_us() {
+  const float beats = 4.0f / (float)kScaleDen[s_scale];
+  return (uint64_t)(60.0e6f / s_bpm * beats);
+}
+
+// ------------------------------------------------------------------
+// external clock helpers
+static void fire_step(int step);
+static bool song_advance();
+
+static int ext_clocks_per_step() {
+  // one step = 16/scaleDen MIDI 16ths; 24 clocks per quarter, 6 per 16th
+  return 6 * kStepCount / kScaleDen[s_scale];
+}
+
+static int spp16_per_step() {
+  // song position pointer counts MIDI 16ths (1/1 step = 16 of them)
+  return kStepCount / kScaleDen[s_scale];
+}
+
+static void ext_transport_start(int step, int song_slot) {
+  portENTER_CRITICAL(&s_seq_mux);
+  if (s_song_mode) {
+    if (song_slot >= 0) {
+      s_song_pos = song_slot;
+      s_pattern = s_song[song_slot] - 1;
+    } else {
+      // plain master START: the chain plays from the first filled slot
+      int n = 0;
+      while (n < 4 && s_song[n] == 0) n++;
+      if (n < 4) {
+        s_song_pos = n;
+        s_pattern = s_song[n] - 1;
+      } else {
+        s_song_mode = false;
+      }
+    }
+  } else {
+    s_song_pos = -1;
+  }
+  s_step = step;
+  s_playhead = -1;
+  s_next_us = (uint64_t)esp_timer_get_time();   // re-anchor the internal clock
+  s_running = true;
+  portEXIT_CRITICAL(&s_seq_mux);
+  s_ext = true;
+  s_first_clock = true;
+  s_clk = 0;
+}
+
+static void ext_transport_stop() {
+  s_ext = false;
+  s_first_clock = false;
+  s_clk = 0;
+  portENTER_CRITICAL(&s_seq_mux);
+  s_running = false;
+  s_next_us = (uint64_t)esp_timer_get_time();   // re-anchor the internal clock
+  portEXIT_CRITICAL(&s_seq_mux);
+  synth_seq_release();
+  s_playhead = -1;
+}
+
+static void ext_fire_step() {
+  fire_step(s_step);
+  s_step++;
+  if (s_step >= kStepCount) {
+    s_step = 0;
+    if (s_song_mode && !song_advance()) {
+      ext_transport_stop();   // chain ended, no loop: stop cleanly
+    }
+  }
+}
+
+// consume the transport event queue (runs on the render task from seq_tick)
+static void midi_pump() {
+  MidiEvType ev;
+  while (usb_midi_next_event(&ev)) {
+    switch (ev) {
+      case MIDI_EV_START:
+        ext_transport_start(0, -1);
+        break;
+      case MIDI_EV_STOP:
+        if (s_ext) ext_transport_stop();
+        break;
+      case MIDI_EV_CONTINUE: {
+        // SPP + CONTINUE resumes at the song position
+        const int spp = usb_midi_take_spp();
+        int step = 0, slot = -1;
+        if (spp >= 0) {
+          const int whole = spp / spp16_per_step();
+          step = whole % kStepCount;
+          if (s_song_mode) {
+            int filled[4];
+            int nf = 0;
+            for (int i = 0; i < 4; i++)
+              if (s_song[i]) filled[nf++] = i;
+            if (nf > 0) slot = filled[(whole / kStepCount) % nf];
+          }
+        }
+        ext_transport_start(step, slot);
+        break;
+      }
+      case MIDI_EV_CLOCK:
+        if (!s_ext) break;   // idle clocks: tempo is still measured
+        if (s_first_clock) {
+          // the master's first clock marks the start of the armed step
+          s_first_clock = false;
+          s_clk = 0;
+          ext_fire_step();
+          break;
+        }
+        if (++s_clk >= ext_clocks_per_step()) {
+          s_clk = 0;
+          ext_fire_step();
+        }
+        break;
+    }
+  }
+  // auto fallback: master detached -> back to the internal clock
+  if (s_ext && !usb_midi_attached()) ext_transport_stop();
+}
+
+static void fire_step(int step) {
+  const Pattern &p = s_patterns[s_pattern];
+  s_playhead = step;
+  if (p.mute & (uint16_t)(1u << step)) {
+    synth_seq_release();               // rest: sequencer gate off, no retune
+    return;
+  }
+  for (int o = 0; o < kOscCount; o++)
+    synth_set_osc_offset(o, p.offsets[step][o]);
+
+  // a held key overrides the pattern root (live)
+  const uint8_t root = (synth_note_stack_size() > 0)
+                         ? synth_current_note() : p.root;
+  synth_seq_trigger(root);
+}
+
+// advance to the next filled song slot (order 0..3, optional loop);
+// returns false when the chain ends without looping
+
+void seq_tick() {
+  // USB-MIDI master transport first: it can start/stop/reposition us and,
+  // while it drives (s_ext), it owns the steps completely.
+  midi_pump();
+  if (s_ext) return;
+
+  if (!s_running) return;
+  const uint64_t now = (uint64_t)esp_timer_get_time();
+  const uint64_t dur = step_duration_us();
+
+  int due = 0;
+  portENTER_CRITICAL(&s_seq_mux);
+  uint64_t next = s_next_us;
+  while ((int64_t)(now - next) >= 0 && due < 8) {
+    next += dur;
+    due++;
+  }
+  // resync if we fell hopelessly behind (stall, debugger, boot spike)
+  if ((int64_t)(now - next) > (int64_t)dur) next = now;
+  s_next_us = next;
+  portEXIT_CRITICAL(&s_seq_mux);
+
+  // fire outside the lock: engine writes must not run in a spinlock
+  while (due--) {
+    fire_step(s_step);
+    s_step++;
+    if (s_step >= kStepCount) {
+      s_step = 0;
+      if (s_song_mode && !song_advance()) {
+        // end of the chain, no loop: stop cleanly
+        s_running = false;
+        synth_seq_release();
+        s_song_pos = -1;
+        s_playhead = -1;
+        break;
+      }
+    }
+  }
+}
+
+// advance to the next filled song slot (order 0..3, optional loop);
+// returns false when the chain ends without looping
+static bool song_advance() {
+  int n = s_song_pos + 1;
+  while (n < 4 && s_song[n] == 0) n++;
+  if (n >= 4 && s_song_loop) {
+    n = 0;
+    while (n < 4 && s_song[n] == 0) n++;
+  }
+  if (n >= 4) return false;
+  s_song_pos = n;
+  s_pattern = s_song[n] - 1;     // edits follow what is heard
+  return true;
+}
+
+// ------------------------------------------------------------------
+void seq_run(bool run) {
+  if (run) {
+    portENTER_CRITICAL(&s_seq_mux);
+    s_song_mode = false;                 // single-pattern mode wins
+    s_step = 0;
+    s_playhead = -1;
+    s_next_us = (uint64_t)esp_timer_get_time();
+    s_running = true;
+    portEXIT_CRITICAL(&s_seq_mux);
+  } else {
+    s_running = false;
+    synth_seq_release();
+    s_playhead = -1;
+  }
+}
+
+bool seq_running() { return s_running; }
+
+// ------------------------------------------------------------------
+// user transport: SPACE / ENTER. With a USB-MIDI master attached these
+// become a join/arm: the pattern (or the armed song) plays under the
+// master's clock, starting on its next step boundary; the master's own
+// START/STOP always take over regardless.
+void seq_user_run(bool run) {
+  if (!run) {
+    if (s_ext) ext_transport_stop();
+    else seq_run(false);
+    return;
+  }
+  if (usb_midi_attached()) {
+    if (s_ext) return;             // already slaving to the master
+    ext_transport_start(0, -1);    // join: first step on the next clock
+    return;
+  }
+  seq_run(true);
+}
+
+bool seq_user_song_run(bool run) {
+  if (!run) {
+    if (s_ext) {
+      ext_transport_stop();
+      return true;
+    }
+    return seq_song_run(false);
+  }
+  if (usb_midi_attached()) {
+    if (s_ext) return true;
+    int n = 0;
+    while (n < 4 && s_song[n] == 0) n++;
+    if (n >= 4) return false;      // nothing chained
+    portENTER_CRITICAL(&s_seq_mux);
+    s_song_mode = true;
+    portEXIT_CRITICAL(&s_seq_mux);
+    ext_transport_start(0, -1);    // plays on the master's next START
+    return true;
+  }
+  return seq_song_run(true);
+}
+
+// ------------------------------------------------------------------
+// song mode
+void seq_song_set_slot(int slot, int pattern) {
+  if (slot < 0 || slot >= 4) return;
+  if (pattern < 0) pattern = 0;
+  if (pattern > kPatternCount) pattern = kPatternCount;
+  s_song[slot] = (uint8_t)pattern;
+}
+
+int seq_song_get_slot(int slot) {
+  return (slot >= 0 && slot < 4) ? s_song[slot] : 0;
+}
+
+void seq_song_set_loop(bool loop) { s_song_loop = loop; }
+bool seq_song_loop() { return s_song_loop; }
+
+bool seq_song_run(bool run) {
+  if (run) {
+    int n = 0;
+    while (n < 4 && s_song[n] == 0) n++;
+    if (n >= 4) return false;            // nothing chained
+    portENTER_CRITICAL(&s_seq_mux);
+    s_song_mode = true;
+    s_song_pos = n;
+    s_pattern = s_song[n] - 1;
+    s_step = 0;
+    s_playhead = -1;
+    s_next_us = (uint64_t)esp_timer_get_time();
+    s_running = true;
+    portEXIT_CRITICAL(&s_seq_mux);
+  } else {
+    portENTER_CRITICAL(&s_seq_mux);
+    s_song_mode = false;
+    s_song_pos = -1;
+    s_running = false;
+    portEXIT_CRITICAL(&s_seq_mux);
+    synth_seq_release();
+    s_playhead = -1;
+  }
+  return true;
+}
+
+bool seq_song_playing() { return s_song_mode && s_running; }
+int  seq_song_pos() { return s_song_mode ? s_song_pos : -1; }
+
+void seq_set_bpm(float bpm) {
+  if (bpm < 20.0f)   bpm = 20.0f;
+  if (bpm > 300.0f)  bpm = 300.0f;
+  s_bpm = bpm;
+}
+float seq_bpm() {
+  // while a USB-MIDI master is synced, its measured tempo is only borrowed
+  // (the user's own tempo stays untouched underneath)
+  if (usb_midi_attached() && usb_midi_locked())
+    return (float)usb_midi_bpm_x100() / 100.0f;
+  return s_bpm;
+}
+
+void seq_set_pattern(int index) {
+  if (index < 0) index = 0;
+  if (index >= kPatternCount) index = kPatternCount - 1;
+  s_pattern = index;
+}
+int seq_pattern() { return s_pattern; }
+
+void seq_set_scale(int index) {
+  if (index < 0) index = 0;
+  if (index > 4) index = 4;
+  s_scale = index;
+  s_clk = 0;   // external clock: resync the boundary counter
+}
+int seq_scale() { return s_scale; }
+const char *seq_scale_name(int index) {
+  return (index >= 0 && index <= 4) ? kScaleName[index] : kScaleName[4];
+}
+
+void seq_set_step_offset(int step, int osc, int8_t semitones) {
+  if (step < 0 || step >= kStepCount) return;
+  if (osc < 0 || osc >= kOscCount) return;
+  if (semitones < kOffsetMin) semitones = kOffsetMin;
+  if (semitones > kOffsetMax) semitones = kOffsetMax;
+  s_patterns[s_pattern].offsets[step][osc] = semitones;
+  shadow_sync(s_pattern);
+}
+
+const void *seq_pattern_ptr() { return &s_patterns[s_pattern]; }
+
+// tamper check: report any byte of the pattern bank that changed without
+// going through a setter (called from the UI heartbeat)
+void seq_tamper_check() {
+  for (int p = 0; p < kPatternCount; p++) {
+    if (memcmp(&s_patterns[p], &s_shadow[p], sizeof(Pattern)) == 0) continue;
+    const uint8_t *a = (const uint8_t *)&s_patterns[p];
+    const uint8_t *b = (const uint8_t *)&s_shadow[p];
+    char det[200]; int n = 0;
+    n += snprintf(det, sizeof(det), "[seq] TAMPER p%d @0x%08x:",
+                  p + 1, (unsigned)(uintptr_t)&s_patterns[p]);
+    for (int i = 0; i < (int)sizeof(Pattern) && n < (int)sizeof(det) - 24; i++) {
+      if (a[i] != b[i])
+        n += snprintf(det + n, sizeof(det) - n, " b%d(%d->%d)",
+                      i, (int)(int8_t)b[i], (int)(int8_t)a[i]);
+    }
+    Serial.println(det);
+    shadow_sync(p);   // resync: report each corruption event once
+  }
+}
+
+int8_t seq_step_offset(int step, int osc) {
+  if (step < 0 || step >= kStepCount) return 0;
+  if (osc < 0 || osc >= kOscCount) return 0;
+  return s_patterns[s_pattern].offsets[step][osc];
+}
+
+void seq_set_root(uint8_t midi_note) {
+  s_patterns[s_pattern].root = midi_note;
+  shadow_sync(s_pattern);
+}
+uint8_t seq_root() { return s_patterns[s_pattern].root; }
+
+void seq_toggle_mute(int step) {
+  seq_set_mute(step, !seq_step_muted(step));
+}
+
+void seq_set_mute(int step, bool muted) {
+  if (step < 0 || step >= kStepCount) return;
+  if (muted) s_patterns[s_pattern].mute |=  (uint16_t)(1u << step);
+  else       s_patterns[s_pattern].mute &= ~(uint16_t)(1u << step);
+  shadow_sync(s_pattern);
+}
+
+bool seq_step_muted(int step) {
+  if (step < 0 || step >= kStepCount) return false;
+  return (s_patterns[s_pattern].mute & (uint16_t)(1u << step)) != 0;
+}
+
+int seq_playhead() { return s_playhead; }
+
+// ------------------------------------------------------------------
+// persistence: 10 patterns + config + song in NVS (written only on an
+// explicit user save to spare flash wear; loaded once at boot)
+static constexpr uint32_t kCfgMagic = 0x43535935;   // "CSY5"
+
+struct SavedConfig {
+  uint32_t magic;
+  float    bpm;
+  int32_t  scale;
+  uint8_t  osc_type[kOscCount];
+  int8_t   osc_offset[kOscCount];
+  float    glide_ms;
+  int32_t  octaver;
+  int32_t  crush_bits;
+  int32_t  crush_hold;
+  uint8_t  song[4];
+  uint8_t  song_loop;
+};
+
+bool seq_nvs_save() {
+  Preferences prefs;
+  if (!prefs.begin("cardsynth", false)) return false;
+  bool ok = true;
+  for (int i = 0; i < kPatternCount && ok; i++)
+    ok = prefs.putBytes(("pat" + String(i)).c_str(), &s_patterns[i], sizeof(Pattern)) > 0;
+
+  SavedConfig cfg = {};
+  cfg.magic = kCfgMagic;
+  cfg.bpm = s_bpm;
+  cfg.scale = s_scale;
+  for (int o = 0; o < kOscCount; o++) {
+    cfg.osc_type[o] = (uint8_t)synth_osc_type(o);
+    cfg.osc_offset[o] = synth_osc_offset(o);
+  }
+  cfg.glide_ms = synth_glide_ms();
+  cfg.octaver = synth_octaver();
+  cfg.crush_bits = synth_crush_bits();
+  cfg.crush_hold = synth_crush_hold();
+  for (int i = 0; i < 4; i++) cfg.song[i] = s_song[i];
+  cfg.song_loop = s_song_loop ? 1 : 0;
+  if (ok) ok = prefs.putBytes("cfg", &cfg, sizeof(cfg)) > 0;
+  prefs.end();
+  return ok;
+}
+
+bool seq_nvs_load() {
+  Preferences prefs;
+  if (!prefs.begin("cardsynth", true)) return false;
+
+  int loaded = 0;
+  for (int i = 0; i < kPatternCount; i++) {
+    Pattern p;
+    size_t n = prefs.getBytes(("pat" + String(i)).c_str(), &p, sizeof(Pattern));
+    if (n == sizeof(Pattern)) {
+      s_patterns[i] = p;
+      shadow_sync(i);
+      loaded++;
+    }
+  }
+
+  SavedConfig cfg;
+  size_t n = prefs.getBytes("cfg", &cfg, sizeof(cfg));
+  const bool have_cfg = (n == sizeof(cfg)) && (cfg.magic == kCfgMagic);
+  prefs.end();
+
+  if (have_cfg) {
+    seq_set_bpm(cfg.bpm);
+    seq_set_scale(cfg.scale);
+    for (int o = 0; o < kOscCount; o++) {
+      synth_set_osc_type(o, (OscType)cfg.osc_type[o]);
+      synth_set_osc_offset(o, cfg.osc_offset[o]);
+    }
+    synth_set_glide_ms(cfg.glide_ms);
+    synth_set_octaver(cfg.octaver);
+    synth_set_crush_bits(cfg.crush_bits);
+    synth_set_crush_hold(cfg.crush_hold);
+    for (int i = 0; i < 4; i++) s_song[i] = cfg.song[i];
+    s_song_loop = cfg.song_loop != 0;
+  }
+  return loaded > 0 || have_cfg;
+}
+
+} // namespace cardsynth
