@@ -213,19 +213,47 @@ Cardputer ADV: microSD slot, 8 MB flash, no RTC.
       slot; sizes refresh after every operation.
 - Deliverable: patterns/songs/FX round-trip through the SD card.
 
-### Phase 14 — Song → WAV export
-- [ ] Offline render: feed the song chain through the existing
-      `fire_step()` → `synth_render()` path into 256-frame chunks (no
-      realtime pacing); mono 16-bit 44.1 kHz, 44-byte RIFF header.
-- [ ] Filename: `song_<guid>.wav` — GUID from `esp_random()` (hardware RNG),
-      8-4-4-4-12 hex; no RTC needed.
-- [ ] Normalize (+0 dB): two-pass render — pass 1 computes the peak (no
-      write), pass 2 writes with the scale factor so the peak = full scale.
-- [ ] Chunked inside `loop()` with a modal "EXPORT xx%" screen so the 3 s
-      UI-stall watchdog does not fire; `esc` aborts.
-- [ ] One pass through the chain (loop flag ignored for export, one render).
-      FX settings (octaver, bitcrusher) render as configured.
+### Phase 14 — Song → WAV export ✅
+- [x] Offline render: the song chain walks through the **real engine**
+      (per-slot `seq_pat_*` accessors + `synth_seq_trigger`/`synth_render`),
+      sample-accurate step boundaries, mono 16-bit 44.1 kHz, 44-byte RIFF
+      header (sizes known upfront — no seek). 100 ms release tail; one
+      chain pass (loop flag ignored); FX render as configured.
+- [x] Voice ownership: new `audio_core_set_bypass(true)` — the render task
+      outputs silence and skips `seq_tick`/`synth_render` while the export
+      exclusively owns the voice; new `synth_voice_reset()` seeds both
+      normalize passes identically (patch/FX untouched).
+- [x] Filename: **user-entered name** (name-entry modal on `e`: alphanumeric
+      only, ≤ 30 chars, DEL erases, ENTER submits; cancel = the plain `
+      key or fn+esc — on the ADV keyboard "ESC" lives behind fn and the
+      plain key emits a backtick; blank input falls back to
+      `song_<guid>.wav` — GUID v4 from `esp_random()`, hardware RNG).
+- [x] Normalize (+0 dB): two-pass render — pass 1 scans the peak (no
+      write), pass 2 writes with the gain factor (peak → full scale).
+- [x] Chunked inside `loop()` (one ~4 KB buffer per pass, modal screen
+      with live %, pass label "peak scan"/"writing", MB counter, and `
+      / fn+esc abort deleting the partial file). Piano keys and page keys
+      are gated during the name entry and the export.
 - Deliverable: normalized WAV on the SD card, playable on a PC.
+
+### Phase 15 — USB drive mode (file transfer) ✅
+Requested follow-up to Phase 14: "the Cardputer isn't a USB drive on my
+PC — make file transfer easier".
+- [x] Probe: USBMSC (TinyUSB device stack) links in the production
+      `USBMode=hwcdc` build (core 3.3.13 keeps CONFIG_TINYUSB_ENABLED=y)
+      — no FQBN/build change needed; spike sketch under
+      `spike/usb_msc_probe/`.
+- [x] New `usb_msc.{h,cpp}`: SD page key `u` arms the drive — the port
+      switches from USB-Serial-JTAG to the OTG device stack (same one-way
+      runtime rule as the MIDI host mode: hardware reset returns). The
+      card is served raw via `SD_MMC.readRAW/writeRAW` sector callbacks
+      (the core's SD2USBMSC recipe); the firmware does no file I/O while
+      the PC owns the sectors (UI locked to a full-screen drive screen).
+- [x] Refusals: no card / MIDI host armed (`q`) → `FAILED` flash on the
+      SD page.
+- Deliverable: the card appears as a removable drive on the PC; WAVs,
+  pattern JSONs and the song copy back and forth without touching the
+  hardware.
 
 ## Timeline estimate
 ~4–5 weeks remaining (Phases 2–7). Playable mono synth after Phase 2; sequenced after Phase 3.
@@ -242,3 +270,9 @@ Cardputer ADV: microSD slot, 8 MB flash, no RTC.
 2026-12-01: **Root cause of the "sequencer dies after the first note / Space dead / pattern reverts to p01" bug found and fixed:** `s_held[kKeyMapCount]` (14 elements) was indexed by ASCII char code in the piano-key loop — `s_held['z']` wrote ~94 bytes past the array, corrupting neighboring globals (keyboard edge state, page state, loop timers). Landmine present since Phase 2; activated when Phase 10/11 reshuffled the global layout. Fixed by indexing `s_held` by map position everywhere. Verified on device with a live 160 s serial capture: patterns stick across page switches ([ ]→p2..p6 and back), the sequencer runs all steps (playhead s4→s9, load ~18-21%), Space stops it, song chains advance p01→p02 with loop, `[nvs] save ok` (CSY6 config now persisted), zero underruns, no reboots.
 2026-12-01: **Phase 12 (SD bring-up spike) complete:** the ADV's microSD is a dedicated 1-bit SDMMC bus (CLK40/CMD14/D0/39, D3=12 pull-up) — not shared with the display SPI. New `sd_card.{h,cpp}` (SD_MMC 1-bit, lazy idempotent mount). Boot spike on the real card: 1886 MB SDSC mounted, 256 KB write 569 KB/s / read 2583 KB/s / verify OK, underruns 0, audio load unchanged. Phase 13 (JSON import/export) next.
 2026-12-01: **Phase 13 implemented** (SD page in TAB cycle: JSON round-trip of patterns p01-p50 / song / fx via hand-rolled writer + tolerant reader; per-slot `seq_pat_*` accessors; ENTER=load, w=save; import applies pattern-only, meta informational). Flashed; compile verified. Remaining: user round-trip test on device.
+2026-12-01: **Phase 14 implemented** (song -> WAV export: user-named via a name-entry modal with GUID fallback for blank input, offline render through the real engine with audio-core bypass owning the voice, two-pass peak normalize to +0 dB, chunked modal export screen with ESC abort). Flashed; compile verified. Remaining: user on-device export test. All 15 phases (0-14) of the plan are now implemented.
+2026-12-01: **Phase 14 UX fix:** cancel/abort is now the plain ` key (and fn+esc) — on the ADV keyboard ESC lives behind fn and the plain top-left key emits a backtick, which the alphanumeric name filter silently rejected. Export screen now labels the two normalize passes ("pass 1/2: peak scan" shows 0.0 MB by design; "pass 2/2: writing" moves the MB counter).
+2026-12-01: **Phase 15 implemented** (USB drive mode: `u` on the SD page serves the whole card as a USB mass-storage drive over the same cable, raw sector callbacks via USBMSC — which links in the production hwcdc build; hardware reset returns; refusals on no card / MIDI host armed). Flashed; compile verified. Remaining: user transfer test (badending.wav).
+2026-12-01: **WAV export truncation bug fixed (root cause of the "missing badending.wav"):** the pass-finish closed/verified the file while the final partial render buffer (1140 bytes of the release tail) was still unwritten, then the failure path deleted the file. Order fixed (write final buffer -> close -> verify on card), `fail()` made idempotent. Verified end to end on device + PC: `export done: badending.wav, 5521 KB, gain 2.217 (verified on card)`, file present at the exact expected size (5,653,664 B) with a valid RIFF/WAVE header (mono 44.1 kHz 16-bit, 64.1 s).
+2026-12-01: **Pre-0.1 fixes:** (1) USB-MIDI diagnostics page dropped — TAB cycle is PLAY/SEQ/PATCH/FX/SONG/SD; sync state still shows in the SEQ header, `q` unchanged. (2) Song end without loop now lets the **final step ring for its full duration** (one silent tail step, then release) — previously the stop fired in the same iteration as the last step's trigger, cutting it to the 10 ms release ramp; the exported WAV was already correct because it renders the tail. Same fix in the MIDI-slave path; the tail flag clears on every transport start. (3) SEQ page playhead and SONG page playing-slot highlight now **refresh live while playing** (the pages redraw on the 10 Hz playing cadence, not only on user events).
+**All phases (0-15) implemented. todo.md fully covered.**

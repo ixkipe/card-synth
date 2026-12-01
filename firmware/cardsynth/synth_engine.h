@@ -64,4 +64,9 @@ float synth_level();
 // render one block of mono int16 samples (called by the audio task)
 void synth_render(int16_t *out, size_t frames);
 
+// reset the sounding voice (phases, glide, gate, note stack, crusher
+// hold) without touching the patch or FX — used before an offline render
+// (WAV export) so both normalize passes start from identical state
+void synth_voice_reset();
+
 } // namespace cardsynth

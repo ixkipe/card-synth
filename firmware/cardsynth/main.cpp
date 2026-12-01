@@ -42,12 +42,16 @@
 //   ; / .           change the selected slot's pattern (-- = empty)
 //   o               loop on/off (off = stop at the end of the chain)
 //   w               save: all 50 patterns + patch/FX config + song -> NVS
+//   e               export the song to a WAV on the card (name entry:
+//                   alphanumeric, blank = song_<GUID>.wav, ESC cancels)
 //   TAB / ESC       leave the page (ESC also panics)
 // SD page (file list on the card; file name = slot for pattern files):
 //   up / down       move the cursor (song, fx, p01..p50)
 //   left / right    scroll by 8 rows
 //   ENTER           load the selected file into the synth
 //   w               save the selected resource to the card
+//   u               USB drive mode: the card mounts on the PC
+//                   (hardware reset returns to the synth)
 //   TAB / ESC       leave the page (ESC also panics)
 //   o               cycle step scale 1/1 .. 1/16 (default 1/16)
 //   - / =           tempo -/+ 1 BPM (with shift: -/+ 10)
@@ -70,6 +74,8 @@
 #include "usb_midi.h"
 #include "sd_card.h"
 #include "sd_files.h"
+#include "usb_msc.h"
+#include "wav_export.h"
 #include "diag.h"
 
 #include <Arduino.h>
@@ -126,10 +132,12 @@ enum UsbRole : uint8_t { USB_SERIAL = 0, USB_HOST = 1 };
 static uint8_t s_usb_role = USB_SERIAL;
 static bool s_usb_armed = false;         // usb_midi_go() already called
 
-// pages: PLAY / SEQ / PATCH / FX / SONG / SD / USB
+// pages: PLAY / SEQ / PATCH / FX / SONG / SD
+// (the USB-MIDI diagnostics page was dropped for 0.1: the sync state
+// shows compactly in the SEQ header; `q` still arms host mode)
 enum Page : uint8_t {
   PAGE_PLAY = 0, PAGE_SEQ = 1, PAGE_PATCH = 2, PAGE_FX = 3,
-  PAGE_SONG = 4, PAGE_SD = 5, PAGE_USB = 6,
+  PAGE_SONG = 4, PAGE_SD = 5,
 };
 static uint8_t s_page = PAGE_PLAY;
 static int    s_sel_osc = 0;         // selected oscillator (0..2)
@@ -146,7 +154,6 @@ static bool   s_seq_dirty = true;
 static bool   s_fx_dirty = true;
 static bool   s_song_dirty = true;
 static bool   s_play_dirty = true;
-static bool   s_usb_dirty = true;
 static bool   s_sd_dirty = true;
 static uint32_t s_saved_at = 0;      // "SAVED" flash on the page header
 static uint32_t s_vol_flash = 0;     // brief VOL indicator in the header
@@ -362,12 +369,6 @@ static void sd_save_item(int idx) {
   sd_refresh_sizes();
 }
 
-static void enter_usb_page() {
-  s_page = PAGE_USB;
-  s_usb_dirty = true;
-  M5.Display.setTextScroll(false);
-}
-
 static void enter_sd_page() {
   s_page = PAGE_SD;
   s_sd_dirty = true;
@@ -381,7 +382,6 @@ static void cycle_page() {
   else if (s_page == PAGE_PATCH) enter_fx_page();
   else if (s_page == PAGE_FX) enter_song_page();
   else if (s_page == PAGE_SONG) enter_sd_page();
-  else if (s_page == PAGE_SD) enter_usb_page();
   else enter_play_page();
 }
 
@@ -525,6 +525,15 @@ static Dpad s_prev_dpad = { false, false, false, false };
 static char s_prev_word[16];
 static int  s_prev_word_n = 0;
 static bool s_prev_tab = false, s_prev_esc = false, s_prev_enter = false;
+static bool s_prev_bs = false;
+
+// WAV export name entry (modal): alphanumerics append, DEL erases,
+// ENTER submits (blank -> song_<guid>.wav), ESC cancels the export
+static bool   s_wav_naming = false;
+static char   s_wav_name[31];
+// USB drive mode (modal): the card is served to the PC over USB MSC;
+// a hardware reset is the only way back
+static bool   s_usb_drive = false;
 
 static bool word_fresh(char c) {
   for (int i = 0; i < s_prev_word_n; i++) if (s_prev_word[i] == c) return false;
@@ -557,27 +566,6 @@ static void handle_keys() {
 
   if (!M5Cardputer.Keyboard.isChange()) return;
 
-  // piano keys: press/release edge detection per character. Releases
-  // must be tracked on every page (no stuck notes); presses play notes
-  // only on PLAY and set the pattern root on SEQ.
-  for (int i = 0; i < kKeyMapCount; i++) {
-    char ch = kKeyMap[i].ch;
-    bool pressed = M5Cardputer.Keyboard.isKeyPressed(ch);
-    if (pressed && !s_held[i]) {
-      s_held[i] = true;
-      s_held_note[i] = (uint8_t)(s_octave + kKeyMap[i].semitone);
-      if (s_page == PAGE_PLAY) synth_note_on(s_held_note[i]);
-      else if (s_page == PAGE_SEQ) {
-        seq_set_root(s_held_note[i]);
-        Serial.printf("[seq] root -> %s\n", note_name(s_held_note[i]));
-        s_seq_dirty = true;
-      }
-    } else if (!pressed && s_held[i]) {
-      s_held[i] = false;
-      synth_note_off(s_held_note[i]);
-    }
-  }
-
   auto st = M5Cardputer.Keyboard.keysState();
 
   // ---- compute edges (rising only) ----
@@ -600,6 +588,8 @@ static void handle_keys() {
   const bool tab_e   = st.tab   && !s_prev_tab;   s_prev_tab   = st.tab;
   const bool esc_e   = st.esc   && !s_prev_esc;   s_prev_esc   = st.esc;
   const bool enter_e = st.enter && !s_prev_enter; s_prev_enter = st.enter;
+  const bool bs_now  = st.del || st.backspace;
+  const bool bs_e    = bs_now && !s_prev_bs;      s_prev_bs    = bs_now;
 
   if (s_page == PAGE_SEQ && fresh_n > 0) {
     // diagnostics for the offset-flicker report: show what actually fires
@@ -608,6 +598,69 @@ static void handle_keys() {
     tmp[p] = 0;
     Serial.printf("[seq] keys: %s\n", tmp);
   }
+
+  // ---- WAV export modals (keyboard input is exclusively theirs) ----
+  if (s_usb_drive) {
+    return;   // the card now belongs to the PC: reset is the only exit
+  }
+  if (s_wav_naming) {
+    // cancel = ESC key: fn+esc (st.esc) or the plain ` key (the name is
+    // alphanumeric-only, so '`'/'~' can never be part of it)
+    bool cancel = esc_e;
+    for (int i = 0; i < fresh_n; i++) {
+      const char c = fresh[i];
+      if (c == '`' || c == '~') { cancel = true; continue; }
+      const bool alnum = (c >= '0' && c <= '9') ||
+                         (c >= 'A' && c <= 'Z') ||
+                         (c >= 'a' && c <= 'z');
+      const int len = strlen(s_wav_name);
+      if (alnum && len < 30) {
+        s_wav_name[len] = c;
+        s_wav_name[len + 1] = 0;
+      }
+    }
+    if (bs_e && s_wav_name[0]) s_wav_name[strlen(s_wav_name) - 1] = 0;
+    if (enter_e) {
+      s_wav_naming = false;
+      if (wav_export_start(s_wav_name)) {
+        Serial.printf("[wav] exporting as %s\n", s_wav_name);
+      } else {
+        sd_flash("FAILED");   // no card / empty chain
+      }
+    }
+    if (cancel) s_wav_naming = false;   // back to the SONG page
+    s_song_dirty = true;
+    return;
+  }
+  if (wav_export_active()) {
+    bool abort = esc_e;                 // fn+esc or the plain ` key
+    for (int i = 0; i < fresh_n; i++)
+      if (fresh[i] == '`' || fresh[i] == '~') abort = true;
+    if (abort) wav_export_abort();
+    return;
+  }
+
+  // piano keys: press/release edge detection per character. Releases
+  // must be tracked on every page (no stuck notes); presses play notes
+  // only on PLAY and set the pattern root on SEQ.
+  for (int i = 0; i < kKeyMapCount; i++) {
+    char ch = kKeyMap[i].ch;
+    bool pressed = M5Cardputer.Keyboard.isKeyPressed(ch);
+    if (pressed && !s_held[i]) {
+      s_held[i] = true;
+      s_held_note[i] = (uint8_t)(s_octave + kKeyMap[i].semitone);
+      if (s_page == PAGE_PLAY) synth_note_on(s_held_note[i]);
+      else if (s_page == PAGE_SEQ) {
+        seq_set_root(s_held_note[i]);
+        Serial.printf("[seq] root -> %s\n", note_name(s_held_note[i]));
+        s_seq_dirty = true;
+      }
+    } else if (!pressed && s_held[i]) {
+      s_held[i] = false;
+      synth_note_off(s_held_note[i]);
+    }
+  }
+
   if (tab_e) cycle_page();
 
   // USB role toggle works on every page ('q' is unused elsewhere)
@@ -681,6 +734,11 @@ static void handle_keys() {
       if (c >= '1' && c <= '8') { s_sel_slot = c - '1'; s_song_dirty = true; }
       if (c == 'o') { seq_song_set_loop(!seq_song_loop()); s_song_dirty = true; }
       if (c == 'w') save_all();
+      if (c == 'e') {
+        // open the export name entry (blank -> song_<guid>.wav)
+        s_wav_naming = true;
+        s_wav_name[0] = 0;
+      }
       if (c == ' ') { seq_user_song_run(!seq_song_playing()); s_song_dirty = true; }
     }
     if (enter_e) { seq_user_song_run(!seq_song_playing()); s_song_dirty = true; }
@@ -690,10 +748,21 @@ static void handle_keys() {
     if (d.down)  { seq_song_set_slot(s_sel_slot, (seq_song_get_slot(s_sel_slot) + kPatternCount) % (kPatternCount + 1)); s_song_dirty = true; }
     if (esc_e)   { panic(); enter_play_page(); }
   } else if (s_page == PAGE_SD) {
-    // ---- SD page: file list, ENTER = load, w = save ----
+    // ---- SD page: file list, ENTER = load, w = save, u = USB drive ----
     for (int i = 0; i < fresh_n; i++) {
       const char c = fresh[i];
       if (c == 'w') sd_save_item(s_sel_sd);
+      if (c == 'u') {
+        // USB drive mode: hand the whole card to the PC (reset to exit)
+        if (s_usb_armed) {
+          Serial.println("[msc] refuse: MIDI host armed (reset first)");
+          sd_flash("FAILED");
+        } else if (usb_msc_start()) {
+          s_usb_drive = true;
+        } else {
+          sd_flash("FAILED");   // no card
+        }
+      }
     }
     if (enter_e) sd_load_item(s_sel_sd);
     if (d.up)    { s_sel_sd = (s_sel_sd + 51) % 52; s_sd_dirty = true; }
@@ -1094,7 +1163,7 @@ static void draw_song_page() {
   M5.Display.setCursor(0, 62);
   M5.Display.print("spc/ent run  o loop  w save");
   M5.Display.setCursor(0, 72);
-  M5.Display.print(",/. slot  ;/. pat  1-4 slot");
+  M5.Display.print("e wav export  ,/. slot  ;/. pat");
 }
 
 // ------------------------------------------------------------------
@@ -1145,75 +1214,94 @@ static void draw_sd_page() {
 
   M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
   M5.Display.setCursor(0, 124);
-  M5.Display.print("ent load  w save  ,/. scroll");
+  M5.Display.print("ent load  w save  u usb-drive");
 }
 
 // ------------------------------------------------------------------
-// USB page: live USB-MIDI host diagnostics (the serial monitor is gone
-// while host mode owns the port, so this page is the debug channel)
+// WAV export screens: name entry (modal) and progress
 // ------------------------------------------------------------------
-static void draw_usb_page() {
-  s_usb_dirty = false;
-
+static void draw_wav_naming() {
   M5.Display.fillScreen(TFT_BLACK);
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
   M5.Display.setCursor(0, 0);
-  M5.Display.print("USB MIDI      TAB=page");
+  M5.Display.print("SONG EXPORT      name");
 
+  // input line, size 2 (max ~19 chars visible: show the tail)
+  char shown[24];
+  const int len = strlen(s_wav_name);
+  const int cut = len > 18 ? len - 18 : 0;
+  snprintf(shown, sizeof(shown), "%s_", s_wav_name + cut);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-  M5.Display.setCursor(0, 12);
-  M5.Display.printf("role %s", s_usb_role == USB_HOST ? "HOST armed"
-                                                      : "serial (q=host)");
+  M5.Display.setTextSize(2);
+  M5.Display.setCursor(0, 20);
+  M5.Display.print(shown);
+  M5.Display.setTextSize(1);
 
-  M5.Display.setCursor(0, 24);
-  if (usb_midi_attached()) {
-    M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
-    M5.Display.printf("dev  ATTACH %04x:%04x", usb_midi_vid(), usb_midi_pid());
-  } else {
-    M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
-    if (usb_midi_vid())
-      M5.Display.printf("dev  gone  %04x:%04x", usb_midi_vid(), usb_midi_pid());
-    else
-      M5.Display.print("dev  none enumerated");
-  }
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(0, 56);
+  M5.Display.print("a-z 0-9 type   DEL erase");
+  M5.Display.setCursor(0, 68);
+  M5.Display.print("ENT save   ` cancel");
+  M5.Display.setCursor(0, 92);
+  M5.Display.print("blank name = song_<GUID>.wav");
+}
 
-  const uint8_t scan = usb_midi_diag::scan_status();
-  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-  M5.Display.setCursor(0, 36);
-  M5.Display.printf("enum new=%-3u gone=%-3u", usb_midi_diag::new_dev(),
-                    usb_midi_diag::gone());
-  M5.Display.setCursor(0, 48);
-  if (scan == 2)
-    M5.Display.printf("scan if=%d alt=%d ep=%02x mp=%d",
-                      usb_midi_diag::iface(), usb_midi_diag::alt(),
-                      usb_midi_diag::ep_addr(), usb_midi_diag::maxpkt());
-  else if (scan == 1)
-    M5.Display.print("scan: no MIDI iface!");
-  else
-    M5.Display.print("scan: -");
-
-  M5.Display.setCursor(0, 60);
-  M5.Display.printf("fails claim=%-3u xfer=%-3u", usb_midi_diag::attach_fail(),
-                    usb_midi_diag::xfer_errors());
+static void draw_export_screen() {
+  M5.Display.fillScreen(TFT_BLACK);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(0, 0);
+  M5.Display.print("SONG EXPORT");
 
   M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
-  M5.Display.setCursor(0, 76);
-  M5.Display.printf("clk=%-6u sta=%u stp=%u", usb_midi_diag::clocks(),
-                    usb_midi_diag::starts(), usb_midi_diag::stops());
-  M5.Display.setCursor(0, 88);
-  M5.Display.printf("cont=%u spp=%u", usb_midi_diag::conts(),
-                    usb_midi_diag::spps());
+  M5.Display.setTextSize(4);
+  M5.Display.setCursor(4, 16);
+  M5.Display.printf("%d%%", wav_export_progress());
+  M5.Display.setTextSize(1);
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(0, 48);
+  M5.Display.print(wav_export_pass() == 1
+                       ? "pass 1/2: peak scan (no bytes yet)"
+                       : "pass 2/2: writing (normalized)");
 
-  const int bpm = usb_midi_bpm_x100();
-  M5.Display.setTextColor(usb_midi_locked() ? TFT_GREEN : TFT_DARKGREY,
-                          TFT_BLACK);
-  M5.Display.setCursor(0, 104);
-  M5.Display.printf("bpm %3d.%02d  %s", bpm / 100, bpm % 100,
-                    usb_midi_locked() ? "LOCK" : "no lock");
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(0, 58);
+  M5.Display.print(wav_export_name());
+  M5.Display.setCursor(0, 70);
+  M5.Display.printf("%.1f MB written", (double)wav_export_bytes() / 1000000.0);
+
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(0, 124);
+  M5.Display.print("` or fn+esc = abort");
+}
+
+// ------------------------------------------------------------------
+// USB drive mode screen (modal): the card is a PC drive; reset to exit
+// ------------------------------------------------------------------
+static void draw_usb_drive_screen() {
+  M5.Display.fillScreen(TFT_BLACK);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(0, 0);
+  M5.Display.print("USB DRIVE MODE");
+
+  M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+  M5.Display.setCursor(0, 20);
+  M5.Display.print("The SD card is on your PC");
+  M5.Display.setCursor(0, 32);
+  M5.Display.print("as a removable drive.");
+
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(0, 56);
+  M5.Display.print("Copy the /card-synth/ files");
+  M5.Display.setCursor(0, 68);
+  M5.Display.print("(e.g. badending.wav), safely");
+  M5.Display.setCursor(0, 80);
+  M5.Display.print("eject, then RESET the device");
+  M5.Display.setCursor(0, 92);
+  M5.Display.print("to return to the synth.");
 
   M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
   M5.Display.setCursor(0, 120);
-  M5.Display.print("q arm  reset=serial");
+  M5.Display.print("(serial monitor offline now)");
 }
 
 // ------------------------------------------------------------------
@@ -1226,18 +1314,22 @@ static void draw_status() {
     s_play_dirty = s_seq_dirty = s_patch_dirty = s_fx_dirty = s_song_dirty = s_sd_dirty = true;
   }
 
+  // WAV export modals take over the screen completely
+  if (s_usb_drive)         { draw_usb_drive_screen(); return; }
+  if (s_wav_naming)        { draw_wav_naming(); return; }
+  if (wav_export_active()) { draw_export_screen(); return; }
+
   if (s_page == PAGE_PLAY) {
     draw_play_status();
   } else if (s_page == PAGE_SEQ) {
-    if (s_seq_dirty) draw_seq_page();
+    // the playhead highlight must track playback while the page is open
+    if (s_seq_dirty || seq_running()) draw_seq_page();
   } else if (s_page == PAGE_FX) {
     if (s_fx_dirty) draw_fx_page();
   } else if (s_page == PAGE_SONG) {
-    if (s_song_dirty) draw_song_page();
+    if (s_song_dirty || seq_song_playing()) draw_song_page();
   } else if (s_page == PAGE_SD) {
     if (s_sd_dirty) draw_sd_page();
-  } else if (s_page == PAGE_USB) {
-    draw_usb_page();   // live counters: refresh every pass
   } else if (s_patch_dirty) {
     draw_patch_page();
   }
@@ -1314,6 +1406,11 @@ void loop() {
     s_sd_flash_at = 0;
     if (s_page == PAGE_SD) s_sd_dirty = true;
   }
+  // WAV export pump: one ~4 KB buffer per pass keeps the loop responsive;
+  // on completion the flash label lands on the SONG page header
+  if (wav_export_active()) {
+    if (wav_export_tick()) sd_flash(wav_export_failed() ? "FAILED" : "SAVED");
+  }
   // pattern quick-jump entry ('p' + two digits) times out after 3 s
   if (s_pat_entry && millis() - s_pat_entry_at > 3000) {
     s_pat_entry = 0;
@@ -1324,7 +1421,7 @@ void loop() {
   const bool playing = seq_running() || seq_song_playing();
   const bool fast_page =
       (s_page == PAGE_SEQ || s_page == PAGE_PLAY || s_page == PAGE_SONG ||
-       s_page == PAGE_USB);
+       s_page == PAGE_SD);
   if (millis() - last > (playing && fast_page ? 100 : 200)) {
     last = millis();
     draw_status();

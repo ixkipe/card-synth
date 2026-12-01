@@ -59,7 +59,7 @@ falls back to the previous one still held (classic mono synth behavior).
 
 ## Pages
 
-<kbd>TAB</kbd> cycles: **PLAY → SEQ → PATCH → FX → SONG → PLAY**.
+<kbd>TAB</kbd> cycles: **PLAY → SEQ → PATCH → FX → SONG → SD → PLAY**.
 <kbd>ESC</kbd> on any page stops all sound and returns to PLAY.
 
 ### PLAY — live performance
@@ -140,9 +140,29 @@ order, skipping empty slots. Each pattern keeps its own root and rests.
 | <kbd>;</kbd> / <kbd>.</kbd> | slot's pattern −/+ (`--` = empty) |
 | <kbd>o</kbd> | loop on/off (off = stop at the end of the chain) |
 | <kbd>w</kbd> | save everything to flash |
+| <kbd>e</kbd> | export the song to a WAV file on the card |
 
 While the song runs, the pattern selection on the SEQ page follows
 playback — editing edits what you hear.
+
+### Song export to WAV (`e` on the SONG page)
+
+Pressing <kbd>e</kbd> opens a **name entry** screen: type a file name
+(alphanumeric only, up to 30 characters — DEL erases), then
+
+- <kbd>ENTER</kbd> saves — with a **blank** input the file is named
+  `song_<GUID>.wav` (random GUID, no clock needed on the device)
+- the <kbd>`</kbd> key (top-left; plain or fn+ESC) cancels
+
+The song renders offline through the real engine (same voice, step logic
+and FX as playback — including the bitcrusher and octaver) and writes a
+normalized mono 16-bit 44.1 kHz WAV to `/card-synth/`: the peak of the
+whole song lands at full scale (+0 dB). The screen shows progress in two
+passes — `pass 1/2: peak scan` (nothing written yet, fast), then
+`pass 2/2: writing` (the MB counter moves here). <kbd>`</kbd> aborts (no
+partial file is kept). The live output is silent while exporting; one
+chain pass is rendered (the loop flag is ignored). Overwrites a file of
+the same name.
 
 ### SD — files on the card
 
@@ -155,6 +175,7 @@ human-editable JSON.
 | <kbd>,</kbd> / <kbd>/</kbd> (left/right) | scroll by 8 rows |
 | <kbd>ENTER</kbd> | **load** the selected file into the synth |
 | <kbd>w</kbd> | **save** the selected resource to the card |
+| <kbd>u</kbd> | **USB drive mode** — the card mounts on the PC |
 
 - `song` = the 32-slot chain + loop flag → `/card-synth/song.json`
 - `fx` = octaver + bitcrusher → `/card-synth/fx.json`
@@ -164,6 +185,13 @@ human-editable JSON.
 - Pattern files carry a `meta` block (oscillator types, glide) for
   reference; import applies only the pattern itself.
 - The header flashes `SAVED` / `LOADED` / `FAILED`; no card shows `no card`.
+
+**USB drive mode** (`u` on the SD page): the Cardputer presents the whole
+card to the PC as a removable drive over the same USB-C cable — no card
+pulling, no reader. Copy the `/card-synth/` files, safely eject, then
+**reset the device** to return (the port switches to the drive stack,
+so the serial monitor is offline in this mode — same one-way rule as
+the USB-MIDI host mode).
 
 ---
 

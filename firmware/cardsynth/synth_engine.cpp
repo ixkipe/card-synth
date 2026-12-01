@@ -179,6 +179,13 @@ void synth_all_notes_off() {
   if (s_voice.gate > 0.0f || s_voice.gate_dir > 0) s_voice.gate_dir = -1;
 }
 
+void synth_voice_reset() {
+  s_voice = Voice{};
+  s_stack_len = 0;
+  s_hold_cnt = 0;
+  s_hold_val = 0.0f;
+}
+
 // ------------------------------------------------------------------
 void synth_set_osc_type(int osc, OscType type) {
   if (osc < 0 || osc >= kOscCount) return;

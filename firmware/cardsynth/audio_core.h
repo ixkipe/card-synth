@@ -23,5 +23,9 @@ bool audio_core_start();                 // spawn render task + prime stream
 void audio_core_set_running(bool run);   // true = synth passes through, false = muted
 bool audio_core_running();
 const AudioStats &audio_core_stats();
+// WAV export: true = the render task outputs silence and skips seq_tick +
+// synth_render, so the offline export exclusively owns the synth voice
+void audio_core_set_bypass(bool bypass);
+bool audio_core_bypass();
 
 } // namespace cardsynth

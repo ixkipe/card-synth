@@ -55,6 +55,9 @@ static uint8_t s_song[kSongSlots];
 static bool    s_song_loop   = false;
 static bool    s_song_mode   = false;       // playing the song (vs one pattern)
 static int     s_song_pos    = -1;          // current song slot
+// chain end without loop: the final step has fired but must ring for its
+// full duration before the release — one silent tail step, then stop
+static bool    s_song_tail   = false;
 
 static const int        kScaleDen[5]  = { 1, 2, 4, 8, 16 };
 static const char *const kScaleName[5] = { "1/1", "1/2", "1/4", "1/8", "1/16" };
@@ -71,6 +74,7 @@ void seq_init() {
   s_running = false;
   s_song_mode = false;
   s_song_pos = -1;
+  s_song_tail = false;
   for (int i = 0; i < kSongSlots; i++) s_song[i] = 0;
   s_song_loop = false;
   s_next_us = 0;
@@ -102,8 +106,7 @@ static int spp16_per_step() {
 
 static void ext_transport_start(int step, int song_slot) {
   portENTER_CRITICAL(&s_seq_mux);
-  if (s_song_mode) {
-    if (song_slot >= 0) {
+  if (s_song_mode) {    if (song_slot >= 0) {
       s_song_pos = song_slot;
       s_pattern = s_song[song_slot] - 1;
     } else {
@@ -122,6 +125,7 @@ static void ext_transport_start(int step, int song_slot) {
   }
   s_step = step;
   s_playhead = -1;
+  s_song_tail = false;
   s_next_us = (uint64_t)esp_timer_get_time();   // re-anchor the internal clock
   s_running = true;
   portEXIT_CRITICAL(&s_seq_mux);
@@ -143,12 +147,18 @@ static void ext_transport_stop() {
 }
 
 static void ext_fire_step() {
+  if (s_song_tail) {
+    // the final step rang for its full duration: stop cleanly
+    s_song_tail = false;
+    ext_transport_stop();
+    return;
+  }
   fire_step(s_step);
   s_step++;
   if (s_step >= kStepCount) {
     s_step = 0;
     if (s_song_mode && !song_advance()) {
-      ext_transport_stop();   // chain ended, no loop: stop cleanly
+      s_song_tail = true;   // no loop: let the last step ring out first
     }
   }
 }
@@ -246,17 +256,23 @@ void seq_tick() {
 
   // fire outside the lock: engine writes must not run in a spinlock
   while (due--) {
+    if (s_song_tail) {
+      // the final step has now rung for its full duration: stop cleanly
+      s_song_tail = false;
+      s_running = false;
+      synth_seq_release();
+      s_song_pos = -1;
+      s_playhead = -1;
+      break;
+    }
     fire_step(s_step);
     s_step++;
     if (s_step >= kStepCount) {
       s_step = 0;
       if (s_song_mode && !song_advance()) {
-        // end of the chain, no loop: stop cleanly
-        s_running = false;
-        synth_seq_release();
-        s_song_pos = -1;
-        s_playhead = -1;
-        break;
+        // end of the chain, no loop: the final step must ring out for its
+        // full duration before the release — one silent tail step
+        s_song_tail = true;
       }
     }
   }
@@ -284,6 +300,7 @@ void seq_run(bool run) {
     s_song_mode = false;                 // single-pattern mode wins
     s_step = 0;
     s_playhead = -1;
+    s_song_tail = false;
     s_next_us = (uint64_t)esp_timer_get_time();
     s_running = true;
     portEXIT_CRITICAL(&s_seq_mux);
@@ -364,6 +381,7 @@ bool seq_song_run(bool run) {
     s_pattern = s_song[n] - 1;
     s_step = 0;
     s_playhead = -1;
+    s_song_tail = false;
     s_next_us = (uint64_t)esp_timer_get_time();
     s_running = true;
     portEXIT_CRITICAL(&s_seq_mux);
@@ -372,6 +390,7 @@ bool seq_song_run(bool run) {
     s_song_mode = false;
     s_song_pos = -1;
     s_running = false;
+    s_song_tail = false;
     portEXIT_CRITICAL(&s_seq_mux);
     synth_seq_release();
     s_playhead = -1;

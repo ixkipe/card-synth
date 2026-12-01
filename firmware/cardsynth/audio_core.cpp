@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstring>
 
 namespace cardsynth {
 
@@ -24,6 +25,7 @@ static TaskHandle_t  s_task     = nullptr;
 static volatile uint32_t s_release_ptr[kBufferCount]; // map data ptr -> index
 
 static std::atomic<bool> s_running{ true };   // master mute gate (stream stays alive)
+static std::atomic<bool> s_bypass{ false };   // WAV export owns the synth voice
 static AudioStats s_stats{};
 
 // ------------------------------------------------------------------
@@ -115,8 +117,13 @@ static void on_buffer_release(void *args, const void *data, uint8_t channel) {
 
 // ------------------------------------------------------------------
 static void fill_buffer(int idx) {
-  const bool run = s_running.load(std::memory_order_relaxed);
   int16_t *out = s_buffers[idx];
+  if (s_bypass.load(std::memory_order_relaxed)) {
+    // export mode: silence — the offline render owns the voice
+    memset(out, 0, kFramesPerBuf * sizeof(int16_t));
+    return;
+  }
+  const bool run = s_running.load(std::memory_order_relaxed);
   synth_render(out, kFramesPerBuf);
   if (!run) {
     for (size_t n = 0; n < kFramesPerBuf; n++) out[n] = 0;
@@ -138,8 +145,9 @@ static void render_task(void *) {
     diag_render_tick(RP_FILL);
     // sequencer clock: ~5.8 ms cadence from this task, far tighter than
     // the UI loop. Due steps fire before the buffer render so the new
-    // offsets land in the same audio block.
-    seq_tick();
+    // offsets land in the same audio block. (Skipped in export bypass:
+    // the offline render owns the voice and the transport.)
+    if (!s_bypass.load(std::memory_order_relaxed)) seq_tick();
     fill_buffer(idx);
     uint64_t dt = esp_timer_get_time() - t0;
     float load = 100.0f * (float)dt / (float)buffer_time_us;
@@ -188,6 +196,8 @@ bool audio_core_start() {
 
 void audio_core_set_running(bool run) { s_running = run; }
 bool audio_core_running()             { return s_running.load(); }
+void audio_core_set_bypass(bool bypass) { s_bypass = bypass; }
+bool audio_core_bypass()              { return s_bypass.load(); }
 const AudioStats &audio_core_stats()  { return s_stats; }
 
 } // namespace cardsynth
