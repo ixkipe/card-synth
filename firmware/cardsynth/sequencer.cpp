@@ -545,7 +545,12 @@ bool seq_nvs_load() {
       synth_set_osc_offset(o, cfg.osc_offset[o]);
     }
     synth_set_glide_ms(cfg.glide_ms);
-    synth_set_octaver(cfg.octaver);
+    // old saves stored the +1/+2 bitmask (0..3); the octaver is now
+    // per-osc +1 only — clamp 2/3 down to on
+    int oct = cfg.octaver;
+    if (oct < 0) oct = 0;
+    if (oct > 1) oct = 1;
+    synth_set_octaver(oct);
     synth_set_crush_bits(cfg.crush_bits);
     synth_set_crush_hold(cfg.crush_hold);
     for (int i = 0; i < 4; i++) s_song[i] = cfg.song[i];

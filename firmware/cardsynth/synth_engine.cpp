@@ -17,9 +17,9 @@ struct Voice {
   float   phase[kOscCount]      = {0, 0, 0};   // 0..1, free-running
   float   inc[kOscCount]        = {0, 0, 0};   // current (glide-slewed) increments
   float   target_inc[kOscCount] = {0, 0, 0};   // destination increments
-  float   layer_phase[2]        = {0, 0};      // octaver layers (+1/+2 oct)
-  float   layer_inc[2]          = {0, 0};
-  float   layer_target[2]       = {0, 0};
+  float   layer_phase[kOscCount] = {0, 0, 0};  // octaver layer: +1 oct copy of each osc
+  float   layer_inc[kOscCount]   = {0, 0, 0};
+  float   layer_target[kOscCount]= {0, 0, 0};
   float   gate                  = 0.0f;        // de-click gain 0..1
   int8_t  gate_dir              = 0;           // +1 attack, -1 release, 0 steady
   float   glide_a               = 1.0f;        // per-sample slew coefficient (1 = none)
@@ -39,7 +39,7 @@ static int8_t  s_osc_offset[kOscCount] = { 0, 0, 0 };
 static float   s_glide_ms              = 0.0f;
 
 // FX state
-static int s_octaver_mode = 0;         // 0 off, 1 = +1, 2 = +2, 3 = both
+static int s_octaver_mode = 0;         // 0 off, 1 = +1 (per-osc copies)
 static int s_crush_bits   = 16;        // 2..16 (16 = clean)
 static int s_crush_hold   = 1;         // 1..64 samples (1 = off)
 static int s_hold_cnt     = 0;
@@ -47,7 +47,11 @@ static float s_hold_val   = 0.0f;
 
 static constexpr float kAttackS  = 1.0f / (0.002f * (float)kSampleRate); // 2 ms
 static constexpr float kReleaseS = 1.0f / (0.010f * (float)kSampleRate); // 10 ms
-static constexpr float kOscGain  = 0.20f;  // 3 oscs + 2 octaver layers sum to ~1.0
+// gain staging: peak sum is capped at ~1.0 in every octaver mode. 3 plain
+// oscs x 0.20 = 0.6 (the verified pre-Phase-8 level); with the octaver the
+// three +1 layers join at 1/6 each so 6 active oscs also sum to ~1.0.
+static constexpr float kOscGain      = 0.20f;               // octaver off
+static constexpr float kOscGainOct   = 1.0f / 6.0f;         // octaver on
 
 static inline float midi_to_freq(float n) {
   return 440.0f * powf(2.0f, (n - 69.0f) / 12.0f);
@@ -78,15 +82,17 @@ static void voice_update_targets() {
     if (eff > 127) eff = 127;
     s_voice.target_inc[o] = midi_to_freq((float)eff) / sr;
   }
-  // octaver layers copy the base note (no per-osc offsets) one/two
-  // octaves up — organ-style thickening, the plan's "octaver (2 oscs)"
-  for (int L = 0; L < 2; L++) {
-    if (s_octaver_mode & (1 << L)) {
-      int eff = (int)s_voice.note + 12 * (L + 1);
+  // octaver layers: one copy per oscillator, one octave above it — with
+  // per-osc offsets sequenced the layers follow the chord, not the base
+  // note (C4+E4+G4 -> also C5+E5+G5)
+  for (int o = 0; o < kOscCount; o++) {
+    if (s_octaver_mode) {
+      int eff = (int)s_voice.note + (int)s_osc_offset[o] + 12;
+      if (eff < 0)   eff = 0;
       if (eff > 127) eff = 127;
-      s_voice.layer_target[L] = midi_to_freq((float)eff) / sr;
+      s_voice.layer_target[o] = midi_to_freq((float)eff) / sr;
     } else {
-      s_voice.layer_target[L] = 0.0f;
+      s_voice.layer_target[o] = 0.0f;
     }
   }
 }
@@ -95,6 +101,17 @@ static float glide_coeff() {
   // tau = glide_ms/3 so we reach ~95% within the glide time
   float tau = s_glide_ms / 3000.0f;
   return expf(-1.0f / (tau * (float)kSampleRate));
+}
+
+// snap the increments straight to their targets for a no-glide note change.
+// The octaver layers MUST be snapped here too: outside an active glide their
+// increments are only ever written by the snap-on-enable in
+// synth_set_octaver(), so without this they would keep sounding the pitch
+// the note had when the octaver was switched on ("fixed" octaver notes).
+static void voice_snap_increments() {
+  Voice &v = s_voice;
+  for (int o = 0; o < kOscCount; o++) v.inc[o] = v.target_inc[o];
+  for (int o = 0; o < kOscCount; o++) v.layer_inc[o] = v.layer_target[o];
 }
 
 static void stack_remove(uint8_t note) {
@@ -127,8 +144,7 @@ void synth_note_on(uint8_t note) {
     // oscillators keep their phase, only the increments move
     v.glide_a = glide_coeff();
   } else {
-    v.glide_a = 1.0f;
-    for (int o = 0; o < kOscCount; o++) v.inc[o] = v.target_inc[o];
+    voice_snap_increments();
   }
 
   if (v.gate <= 0.0f)      v.gate_dir = +1;   // attack from silence
@@ -154,8 +170,7 @@ void synth_note_off(uint8_t note) {
   if (s_glide_ms > 0.0f) {
     v.glide_a = glide_coeff();
   } else {
-    v.glide_a = 1.0f;
-    for (int o = 0; o < kOscCount; o++) v.inc[o] = v.target_inc[o];
+    voice_snap_increments();
   }
 }
 
@@ -186,15 +201,15 @@ void synth_set_glide_ms(float ms) { s_glide_ms = ms > 0.0f ? ms : 0.0f; }
 // ------------------------------------------------------------------
 void synth_set_octaver(int mode) {
   if (mode < 0) mode = 0;
-  if (mode > 3) mode = 3;
+  if (mode > 1) mode = 1;
   if (s_octaver_mode == mode) return;
   s_octaver_mode = mode;
   voice_update_targets();
   // late-joining layers snap straight to pitch (a finished glide would
   // otherwise leave their increments at 0 forever)
-  for (int L = 0; L < 2; L++) {
-    if (s_octaver_mode & (1 << L)) s_voice.layer_inc[L] = s_voice.layer_target[L];
-    else s_voice.layer_inc[L] = 0.0f;
+  for (int o = 0; o < kOscCount; o++) {
+    if (s_octaver_mode) s_voice.layer_inc[o] = s_voice.layer_target[o];
+    else                s_voice.layer_inc[o] = 0.0f;
   }
 }
 int synth_octaver() { return s_octaver_mode; }
@@ -245,8 +260,7 @@ void synth_seq_trigger(uint8_t root_note) {
   if (s_glide_ms > 0.0f && v.has_played) {
     v.glide_a = glide_coeff();               // glide from the last pitch
   } else {
-    v.glide_a = 1.0f;
-    for (int o = 0; o < kOscCount; o++) v.inc[o] = v.target_inc[o];
+    voice_snap_increments();
   }
   // fresh step: open the gate from silence if closed; if it is already
   // sounding (or mid-release) just make sure it is not releasing —
@@ -287,6 +301,9 @@ static inline float pulse_sample(float phase, float duty, float dt) {
 void synth_render(int16_t *out, size_t frames) {
   Voice &v = s_voice;
   float peak = 0.0f;
+  // gain staging: see the kOscGain constants — peak sum capped ~1.0 in
+  // every octaver mode
+  const float gain = s_octaver_mode ? kOscGainOct : kOscGain;
 
   for (size_t n = 0; n < frames; n++) {
     // gate / de-click ramp
@@ -305,7 +322,7 @@ void synth_render(int16_t *out, size_t frames) {
         v.phase[o] += v.inc[o];
         if (v.phase[o] >= 1.0f) v.phase[o] -= 1.0f;
       }
-      for (int L = 0; L < 2; L++) {
+      for (int L = 0; L < kOscCount; L++) {
         v.layer_phase[L] += v.layer_inc[L];
         if (v.layer_phase[L] >= 1.0f) v.layer_phase[L] -= 1.0f;
       }
@@ -322,7 +339,7 @@ void synth_render(int16_t *out, size_t frames) {
         if (fabsf(v.inc[o] - v.target_inc[o]) < 1e-7f) v.inc[o] = v.target_inc[o];
         else done = false;
       }
-      for (int L = 0; L < 2; L++) {
+      for (int L = 0; L < kOscCount; L++) {
         v.layer_inc[L] += (v.layer_target[L] - v.layer_inc[L]) * k;
         if (fabsf(v.layer_inc[L] - v.layer_target[L]) < 1e-7f) v.layer_inc[L] = v.layer_target[L];
         else done = false;
@@ -345,20 +362,23 @@ void synth_render(int16_t *out, size_t frames) {
       if (v.phase[o] >= 1.0f) v.phase[o] -= 1.0f;
     }
 
-    // octaver layers: copies of the base note one/two octaves up, in
-    // oscillator 1's waveform, gated with the voice
-    for (int L = 0; L < 2; L++) {
-      if (!(s_octaver_mode & (1 << L))) continue;
+    // octaver layers: one copy per oscillator, one octave above it, in its
+    // own waveform, gated with the voice. dt>0 guard: a layer whose
+    // increment is still 0 (just enabled, before the snap) must not feed
+    // poly_blep's division.
+    for (int L = 0; L < kOscCount; L++) {
+      if (!s_octaver_mode) break;
       const float dt = v.layer_inc[L];
+      if (dt <= 0.0f) continue;
       const float ph = v.layer_phase[L];
-      acc += (s_osc_type[0] == OscType::Saw)
+      acc += (s_osc_type[L] == OscType::Saw)
                ? saw_sample(ph, dt)
-               : pulse_sample(ph, s_osc_type[0] == OscType::Pulse ? 0.25f : 0.5f, dt);
+               : pulse_sample(ph, s_osc_type[L] == OscType::Pulse ? 0.25f : 0.5f, dt);
       v.layer_phase[L] += dt;
       if (v.layer_phase[L] >= 1.0f) v.layer_phase[L] -= 1.0f;
     }
 
-    float sm = acc * kOscGain * v.gate;
+    float sm = acc * gain * v.gate;
 
     // bitcrusher: sample-hold then bit-depth quantization, post voice-sum
     if (s_crush_hold > 1) {

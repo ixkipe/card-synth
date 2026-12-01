@@ -19,8 +19,8 @@ Patterns save to flash; up to four can be chained into a song.
   alias-free), each pitched −36…+36 semitones against the played note
 - **16-step sequencer** — per step: the pitch offset of each of the 3
   oscillators (−36…+36) and a rest flag; step scale 1/1 … 1/16 (default 1/16)
-- **FX** — octaver (+1 / +2 octaves, organ-style copies) and bitcrusher
-  (bit depth 2–16 + sample-hold 1–64 samples)
+- **FX** — octaver (+1 octave, a copy of **each** of the 3 oscillators) and
+  bitcrusher (bit depth 2–16 + sample-hold 1–64 samples)
 - **10 pattern slots** in flash (NVS) + patch/FX/song settings
 - **Song mode** — chain up to 4 patterns, optional loop
 - **USB-MIDI sync (IN)** — plug a Roland T-8/S-1 into the USB-C port and the
@@ -120,7 +120,7 @@ All edits apply to the sounding note immediately.
 
 | Key | Action |
 |---|---|
-| <kbd>o</kbd> | octaver: off → +1 → +2 → +1+2 |
+| <kbd>o</kbd> | octaver: off → +1 (copies each of the 3 oscillators one octave up) |
 | <kbd>;</kbd> / <kbd>.</kbd> | bitcrusher depth ±1 bit (shift ±4); 16 = clean |
 | <kbd>,</kbd> / <kbd>/</kbd> | sample-hold ±1 (shift ±8); 1 = off |
 

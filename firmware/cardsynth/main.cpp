@@ -47,7 +47,7 @@
 //   piano keys      set the pattern root (a held key overrides it live)
 //   TAB / ESC       leave the page (ESC also panics)
 // FX page:
-//   o               cycle octaver: off / +1 / +2 / +1+2
+//   o               cycle octaver: off / +1 (per-osc copies)
 //   up / down       crusher bit depth +-1 (shift: +-4), 16 = clean
 //   left / right    crusher sample-hold +-1 (shift: +-8)
 //   TAB / ESC       leave the page (ESC also panics)
@@ -562,7 +562,7 @@ static void handle_keys() {
     // ---- FX page ----
     for (int i = 0; i < fresh_n; i++) {
       const char c = fresh[i];
-      if (c == 'o') { synth_set_octaver((synth_octaver() + 1) & 3); s_fx_dirty = true; }
+      if (c == 'o') { synth_set_octaver(synth_octaver() ? 0 : 1); s_fx_dirty = true; }
     }
     if (d.up)        { synth_set_crush_bits(synth_crush_bits() + (st.shift ? 4 : 1)); s_fx_dirty = true; }
     if (d.down)      { synth_set_crush_bits(synth_crush_bits() - (st.shift ? 4 : 1)); s_fx_dirty = true; }
@@ -656,8 +656,7 @@ static void draw_play_dynamic() {
   M5.Display.setCursor(100, 44);
   int n = 0;
   buf[0] = 0;
-  if (synth_octaver() & 1) n += snprintf(buf + n, sizeof(buf) - n, "OCT+1");
-  if (synth_octaver() & 2) n += snprintf(buf + n, sizeof(buf) - n, "+2");
+  if (synth_octaver()) n += snprintf(buf + n, sizeof(buf) - n, "OCT+1");
   if (synth_crush_bits() < 16 || synth_crush_hold() > 1)
     n += snprintf(buf + n, sizeof(buf) - n, " CRU%d/%d",
                   synth_crush_bits(), synth_crush_hold());
@@ -846,7 +845,7 @@ static void draw_fx_page() {
   M5.Display.setCursor(0, 0);
   M5.Display.print("FX           TAB=page");
 
-  static const char *kOctName[4] = { "off", "+1", "+2", "+1 +2" };
+  static const char *kOctName[2] = { "off", "+1 all" };
   M5.Display.setTextColor(TFT_GREENYELLOW, TFT_BLACK);
   M5.Display.setCursor(0, 16);
   M5.Display.printf("octaver  %s", kOctName[synth_octaver()]);
@@ -1027,12 +1026,12 @@ void loop() {
     M5Cardputer.Keyboard.readerStats(isr, ev, pass, ovf);
     bool tca_ok = M5.In_I2C.scanID(0x34);   // TCA8418 keyboard controller
     bool es_ok  = M5.In_I2C.scanID(0x18);   // ES8311 codec
-    Serial.printf("[hb] t=%lu held=%d seq=%s song=%s p%d s%d underrun=%u ui_gap=%u kbd isr=%u ev=%u pass=%u ovf=%u i2c tca=%d es=%d usb=att%d run%d lock%d bpm%d clk%u sta%u stp%u err%u\n",
+    Serial.printf("[hb] t=%lu held=%d seq=%s song=%s p%d s%d underrun=%u load=%.1f%% max=%.1f%% ui_gap=%u kbd isr=%u ev=%u pass=%u ovf=%u i2c tca=%d es=%d usb=att%d run%d lock%d bpm%d clk%u sta%u stp%u err%u\n",
                   (unsigned long)now, synth_note_stack_size(),
                   seq_running() ? "run" : "off",
                   seq_song_playing() ? (seq_song_loop() ? "loop" : "play") : "off",
                   seq_pattern() + 1, seq_playhead() + 1,
-                  s.underruns, (unsigned)max_gap,
+                  s.underruns, s.load_pct, s.load_pct_max, (unsigned)max_gap,
                   (unsigned)isr, (unsigned)ev, (unsigned)pass, (unsigned)ovf,
                   (int)tca_ok, (int)es_ok,
                   (int)usb_midi_attached(), (int)usb_midi_master_running(),

@@ -47,9 +47,10 @@ uint8_t synth_current_note();                  // sounding note, 0xFF when none
 void synth_seq_trigger(uint8_t root_note);
 void synth_seq_release();
 
-// FX (post voice-sum): octaver adds up to two oscillators copying the
-// base note one/two octaves up; bitcrusher = bit depth + sample-hold.
-void synth_set_octaver(int mode);      // 0 off, 1 = +1, 2 = +2, 3 = both
+// FX (post voice-sum): octaver adds one oscillator per voice oscillator,
+// each copying its source one octave up (C4+E4+G4 -> also C5+E5+G5);
+// bitcrusher = bit depth + sample-hold.
+void synth_set_octaver(int mode);      // 0 off, 1 = +1 (per-osc copies)
 int  synth_octaver();
 void synth_set_crush_bits(int bits);   // 2..16 (16 = clean)
 int  synth_crush_bits();

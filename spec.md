@@ -13,7 +13,7 @@ CardSynth is a simple, monophonic synthesizer for Cardputer ADV.
 - glide (portamento)
 - FX
   - bitcrusher
-  - octaver, +1 / +2 octaves (to build even bigger chords)
+  - octaver, +1 octave applied to all 3 oscillators (to build even bigger chords)
 - save patterns up to 10
 - chain up to 4 patterns in song mode, song loop support
 - MIDI IN support sync via USB-C (check with Roland T-8 or S-1, connect via USB-C to USB-C cable)

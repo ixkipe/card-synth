@@ -69,11 +69,16 @@ Spec: see `spec.md`. Scope locked: **no filter, no ADSR, no LFO; bitcrusher + oc
 - Deliverable: everything except MIDI is feature-complete
 
 ### Phase 6 — Polish (3–5 days)
-- [ ] Gain staging (3 oscs + octaver sum), tuning table accuracy
+- [ ] Gain staging — done in Phase 8 (per-osc octaver, peak sum capped ~1.0)
+- [ ] Tuning table accuracy
 - [ ] Pop-free transitions, sequencer boundary clicks
 - [ ] Battery drain check
 
-### Phase 7 — MIDI sync integration (final stage)
+### Phase 7 — MIDI sync integration (final stage) — ON HOLD 2026-12-01
+**Paused per todo.md: hardware block; development resumes once the required
+hardware (Roland T-8/S-1) has been purchased.** The firmware work below is
+implemented and PC-unit-tested (`tools\test-usbmidi.ps1`); only the on-device
+link test remains.
 Approach ported from the proven RG-808 USB-MIDI reader (raw class-driver on
 the host stack, not TinyUSB's `tuh_midi` — its `midih_open` only claims
 class 0x01 interfaces, while the Roland T-8/S-1 present the MIDI streaming
@@ -103,8 +108,102 @@ interface as vendor class 0xFF/subclass 0x03, confirmed in RG-808 probe logs).
 - Deliverable: syncs with T-8/S-1 (MIDI IN only per spec; master needs its
   own power — the S3 cannot supply VBUS)
 
+### Phase 8 — Octaver rework: per-oscillator, +1 only (fold with Phase 6 gain staging)
+Spec change (todo.md, 2026-12-01): the octaver copies **all three oscillators**
+one octave up (C4+E4+G4 → also C5+E5+G5), and the **+2 mode is removed**.
+- [x] Engine: octaver mode becomes 0 off / 1 on (+1). Voice layers become
+      per-oscillator: `layer_phase/inc/target[kOscCount][1]`; each layer
+      follows `note + offset[osc] + 12` (clamped 0..127) and renders with its
+      own osc's waveform/duty (no more osc-1 waveform for all layers).
+      Late-joining layers keep the snap-to-pitch behavior; glide slews all
+      layers. A `dt > 0` guard keeps a just-enabled zero-increment layer out
+      of polyBLEP.
+- [x] Gain staging (with Phase 6): worst case 6 active oscillators (3 oscs +
+      3 octaver layers). Octaver-off keeps the verified 0.20/os gain (peak
+      0.6); octaver-on switches to 1/6 per osc so the peak sum stays ~1.0 in
+      every mode. Final ±1 clamp retained as a safety.
+- [x] FX page: octaver cycles off/on (+1 all); PLAY info chip shows OCT+1.
+- [x] Persistence: `SavedConfig.octaver` values 0/1; old saves with value 2/3
+      clamp to 1. `kCfgMagic` stays until Phase 11 changes the song layout.
+- [ ] CPU check: 6 polyBLEP oscs at 44.1 kHz — expected well under 10% of
+      core 1 (was ~5% for 5 oscs); confirm via the heartbeat load figures
+      **on device** (compile verified; sketch 46% flash / 9% RAM).
+- Deliverable: octaver thickens the whole 3-osc chord, CPU + gain verified.
+
+### Phase 9 — Pattern editor quick wins
+- [ ] SEQ page: display **SAVED** in the header for 2 s after `w`, same
+      behavior as the SONG page (`s_saved_at` already exists).
+- [ ] SEQ page: linked step edit — key `a` toggles **ALL** editing (same delta
+      applied to all 3 oscillators at the cursor step, rests unchanged).
+      `ALL` indicator in the SEQ header when active. Needs
+      `seq_set_step_offset_all()` in the sequencer.
+- [ ] SEQ page: root octave −1/0/+1 — **shift + , / .** (left/right) adds
+      ±12 to the pattern root (clamped to the MIDI range), header shows the
+      octave offset; piano keys still set the root directly as before.
+- Deliverable: faster step programming, no page flips.
+
+### Phase 10 — 50 pattern slots (NVS)
+- [ ] `kPatternCount` 10 → 50 (RAM +2.6 KB; song slot values stay uint8).
+- [ ] Persistence: replace the per-pattern `patN` blobs with one ~2.6 KB
+      **bank blob** (`putBytes` once per save); keep manual saves to spare
+      flash wear.
+- [ ] UI: `[` / `]` still cycle; add **quick-jump** — press `p` then two
+      digits (`p 1 2` → pattern 12); header shows `pNN` two digits.
+- [ ] SEQ page grid/labels checked at 50 slots (no layout overflow).
+- Deliverable: 50 patterns, same save/load behavior.
+
+### Phase 11 — Song chain 4 → 32 slots
+- [ ] Engine: `s_song[4]` → `s_song[32]`; `song_advance()` and the SPP slot
+      mapping walk 32 slots; slot values 0/1..50 unchanged.
+- [ ] UI: SONG page draws a **2×8 slot grid** (patterned after the SEQ step
+      grid), cursor moves on all four D-pad directions; keep run/loop/save.
+- [ ] Persistence: `SavedConfig.song[4]` → `song[32]`; **bump `kCfgMagic`**
+      ("CSY5" → "CSY6") — old configs fall back to defaults (song + FX +
+      patch reload from defaults once; patterns unaffected).
+- Deliverable: 32-pattern chains, loop optional.
+
+### Phase 12 — SD card bring-up (spike)
+Cardputer ADV: microSD on SPI, 8 MB PSRAM, 8 MB flash, no RTC.
+- [ ] Find the ADV's SD SPI pin mapping (M5Unified/M5GFX board config or
+      docs); decide whether the SD shares the display's SPI bus.
+- [ ] Mount test with `SD.h` (explicit pins if needed) in the real sketch:
+      coexistence with the audio render task and (later) USB-MIDI host mode.
+- [ ] Decide mount strategy: lazy mount on first card access vs mount at
+      boot with retry on any page that touches the card.
+- Deliverable: a card is mounted and file I/O works alongside audio, no
+  underruns (`un` counter stays 0).
+
+### Phase 13 — SD import/export (JSON)
+- [ ] File layout on the card: `/card-synth/patterns/pNN.json`,
+      `/card-synth/song.json`, `/card-synth/fx.json`.
+- [ ] JSON writers/readers (small hand-rolled writer + reader; no JSON lib
+      dependency unless ArduinoJson is already in the build chain).
+- [ ] Pattern export/import: offsets, rests, root, plus meta (osc types,
+      glide) as a header — one file per pattern slot.
+- [ ] Song export/import: the 32-slot chain + loop flag; FX export/import:
+      octaver, crusher bits/hold.
+- [ ] Minimal file-list UI (D-pad navigate, ENTER load, `w`-style save to a
+      fixed name); "SAVED"/"LOADED" flashes in the header.
+- Deliverable: patterns/songs/FX round-trip through the SD card.
+
+### Phase 14 — Song → WAV export
+- [ ] Offline render: feed the song chain through the existing
+      `fire_step()` → `synth_render()` path into 256-frame chunks (no
+      realtime pacing); mono 16-bit 44.1 kHz, 44-byte RIFF header.
+- [ ] Filename: `song_<guid>.wav` — GUID from `esp_random()` (hardware RNG),
+      8-4-4-4-12 hex; no RTC needed.
+- [ ] Normalize (+0 dB): two-pass render — pass 1 computes the peak (no
+      write), pass 2 writes with the scale factor so the peak = full scale.
+- [ ] Chunked inside `loop()` with a modal "EXPORT xx%" screen so the 3 s
+      UI-stall watchdog does not fire; `esc` aborts.
+- [ ] One pass through the chain (loop flag ignored for export, one render).
+      FX settings (octaver, bitcrusher) render as configured.
+- Deliverable: normalized WAV on the SD card, playable on a PC.
+
 ## Timeline estimate
 ~4–5 weeks remaining (Phases 2–7). Playable mono synth after Phase 2; sequenced after Phase 3.
 
 ## Status
 2026-11-30: Spec changed to monophonic (3 oscs, per-osc sequenced offsets, octaver). Plan rewritten. Phases 0–5 complete; Phase 6 (polish) next, then Phase 7 (MIDI). CPU headroom is a non-issue: 3 oscs + octaver (2 oscs) + bitcrusher ≈ well under 10% of core 1.
+2026-12-01: Phase 7 (USB-MIDI on-device test) **on hold** — hardware block, resumes when the master device is purchased. Feature batch from todo.md planned as Phases 8–14: per-osc +1-only octaver (folded with Phase 6 gain staging), pattern-editor quick wins, 50 patterns, 32-slot song, SD bring-up spike, JSON import/export, normalized GUID-named WAV export. Awaiting go for development.
+2026-12-01: **Phase 8 implemented** (octaver per-osc +1 only, +2 mode removed, gain staged). Compile verified; remaining: on-device listening + heartbeat CPU check.
