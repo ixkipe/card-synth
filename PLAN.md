@@ -171,16 +171,28 @@ one octave up (C4+E4+G4 → also C5+E5+G5), and the **+2 mode is removed**.
       (CSY5)`). Patterns unaffected (bank blob).
 - Deliverable: 32-pattern chains, loop optional.
 
-### Phase 12 — SD card bring-up (spike)
-Cardputer ADV: microSD on SPI, 8 MB PSRAM, 8 MB flash, no RTC.
-- [ ] Find the ADV's SD SPI pin mapping (M5Unified/M5GFX board config or
-      docs); decide whether the SD shares the display's SPI bus.
-- [ ] Mount test with `SD.h` (explicit pins if needed) in the real sketch:
-      coexistence with the audio render task and (later) USB-MIDI host mode.
-- [ ] Decide mount strategy: lazy mount on first card access vs mount at
-      boot with retry on any page that touches the card.
-- Deliverable: a card is mounted and file I/O works alongside audio, no
-  underruns (`un` counter stays 0).
+### Phase 12 — SD card bring-up (spike) ✅
+Cardputer ADV: microSD slot, 8 MB flash, no RTC.
+- [x] Pin mapping found (M5GFX board_spec for m5cardputer_adv, generated
+      from the official schematic): the slot is a **dedicated 1-bit SDMMC
+      bus** — CLK=GPIO40, CMD=GPIO14, D0=GPIO39, D3=GPIO12 pull-up — it
+      does NOT share the display's SPI bus (SCLK=36, MOSI=35).
+- [x] Driver: `SD_MMC` 1-bit mode (`setPins(40,14,39)` + `begin("/sdcard",
+      true)`), not SPI `SD.h`. New module `sd_card.{h,cpp}`: lazy idempotent
+      mount/unmount, card info, and the I/O test. The SDMMC host is a
+      separate peripheral from the DWC2 USB-OTG host (usb_midi) and the
+      display SPI — only CPU cycles are shared.
+- [x] Boot-spike I/O test in the real sketch: 1886 MB SDSC card mounts;
+      256 KB written (569 KB/s) / read (2583 KB/s) / verified / erased
+      under `/card-synth/`.
+- [x] Coexistence: the whole test ran while the audio task rendered —
+      `underruns=0`, audio load unchanged (3.2%). (USB-MIDI host mode is
+      claimed safe by design — different peripheral — to be observed in
+      the field.)
+- [x] Mount strategy decided: **lazy mount on first access**, idempotent;
+      `begin()` fails fast (~100 ms) without a card, so retries are cheap.
+- Deliverable: card mounted, file I/O works alongside audio, `un` counter
+  stays 0.
 
 ### Phase 13 — SD import/export (JSON)
 - [ ] File layout on the card: `/card-synth/patterns/pNN.json`,
@@ -222,3 +234,4 @@ Cardputer ADV: microSD on SPI, 8 MB PSRAM, 8 MB flash, no RTC.
 2026-12-01: **Phase 10 implemented** (50 patterns, single NVS bank blob with legacy patN migration, `p`+two-digit quick-jump, two-digit displays). Flashed; legacy load verified on device. Remaining: user presses `w` once to complete the NVS migration (bank write + legacy key removal).
 2026-12-01: **Phase 11 implemented** (32-slot song chain, SONG page 2×8 grid, digits 1–8, CSY6 config with one-time default fallback — verified on device). Flashed.
 2026-12-01: **Root cause of the "sequencer dies after the first note / Space dead / pattern reverts to p01" bug found and fixed:** `s_held[kKeyMapCount]` (14 elements) was indexed by ASCII char code in the piano-key loop — `s_held['z']` wrote ~94 bytes past the array, corrupting neighboring globals (keyboard edge state, page state, loop timers). Landmine present since Phase 2; activated when Phase 10/11 reshuffled the global layout. Fixed by indexing `s_held` by map position everywhere. Verified on device with a live 160 s serial capture: patterns stick across page switches ([ ]→p2..p6 and back), the sequencer runs all steps (playhead s4→s9, load ~18-21%), Space stops it, song chains advance p01→p02 with loop, `[nvs] save ok` (CSY6 config now persisted), zero underruns, no reboots.
+2026-12-01: **Phase 12 (SD bring-up spike) complete:** the ADV's microSD is a dedicated 1-bit SDMMC bus (CLK40/CMD14/D0/39, D3=12 pull-up) — not shared with the display SPI. New `sd_card.{h,cpp}` (SD_MMC 1-bit, lazy idempotent mount). Boot spike on the real card: 1886 MB SDSC mounted, 256 KB write 569 KB/s / read 2583 KB/s / verify OK, underruns 0, audio load unchanged. Phase 13 (JSON import/export) next.

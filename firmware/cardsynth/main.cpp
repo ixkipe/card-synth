@@ -62,6 +62,7 @@
 #include "synth_engine.h"
 #include "sequencer.h"
 #include "usb_midi.h"
+#include "sd_card.h"
 #include "diag.h"
 
 #include <Arduino.h>
@@ -213,6 +214,19 @@ void setup() {
     M5.Speaker.setVolume(48);
     bool ok = audio_core_start();
     M5.Display.printf("audio core: %s\n", ok ? "started" : "FAILED");
+  }
+  // Phase 12 SD spike: mount + full I/O test with the audio task already
+  // rendering; the heartbeat's underrun counter must stay 0 across this
+  {
+    const AudioStats &pre = audio_core_stats();
+    Serial.printf("[sd] spike begin (underruns=%u)\n", (unsigned)pre.underruns);
+    sd_spi_test();
+    const AudioStats &post = audio_core_stats();
+    Serial.printf("[sd] spike end (underruns=%u, load %.1f%% max %.1f%%)\n",
+                  (unsigned)post.underruns, post.load_pct, post.load_pct_max);
+    M5.Display.printf("sd: %s %llu MB\n",
+                      sd_mounted() ? "mounted" : "no card",
+                      (unsigned long long)sd_size_mb());
   }
   bool usb_ok = usb_midi_start();
   M5.Display.printf("usb-midi: %s\n", usb_ok ? "reader ready (q = MIDI host)" : "FAILED");
