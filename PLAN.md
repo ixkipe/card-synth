@@ -194,17 +194,23 @@ Cardputer ADV: microSD slot, 8 MB flash, no RTC.
 - Deliverable: card mounted, file I/O works alongside audio, `un` counter
   stays 0.
 
-### Phase 13 — SD import/export (JSON)
-- [ ] File layout on the card: `/card-synth/patterns/pNN.json`,
+### Phase 13 — SD import/export (JSON) ✅
+- [x] File layout on the card: `/card-synth/patterns/pNN.json`,
       `/card-synth/song.json`, `/card-synth/fx.json`.
-- [ ] JSON writers/readers (small hand-rolled writer + reader; no JSON lib
-      dependency unless ArduinoJson is already in the build chain).
-- [ ] Pattern export/import: offsets, rests, root, plus meta (osc types,
-      glide) as a header — one file per pattern slot.
-- [ ] Song export/import: the 32-slot chain + loop flag; FX export/import:
-      octaver, crusher bits/hold.
-- [ ] Minimal file-list UI (D-pad navigate, ENTER load, `w`-style save to a
-      fixed name); "SAVED"/"LOADED" flashes in the header.
+- [x] JSON: small hand-rolled writer + tolerant reader (no JSON lib
+      dependency; nested-array-aware int collector + scalar lookups).
+- [x] Pattern export/import: root, rests, 16×3 step offsets + a `meta`
+      block (osc types, glide) written for reference; **import applies only
+      the pattern** (patch untouched — deliberate simplification, cleaner
+      for song-wide imports). New per-slot accessors in the sequencer
+      (`seq_pat_*`), each clamping and refreshing the tamper shadow.
+- [x] Song export/import: the 32-slot chain + loop flag (values clamped
+      0..50 on import). FX export/import: octaver + crusher bits/hold.
+- [x] **New SD page** in the TAB cycle (between SONG and USB): scrolling
+      file list (song, fx, p01..p50) with cached file sizes, cursor wrap,
+      ±8 page scroll, ENTER = load, `w` = save, `SAVED`/`LOADED`/`FAILED`
+      header flash (self-clearing). Loading a pattern also selects its
+      slot; sizes refresh after every operation.
 - Deliverable: patterns/songs/FX round-trip through the SD card.
 
 ### Phase 14 — Song → WAV export
@@ -235,3 +241,4 @@ Cardputer ADV: microSD slot, 8 MB flash, no RTC.
 2026-12-01: **Phase 11 implemented** (32-slot song chain, SONG page 2×8 grid, digits 1–8, CSY6 config with one-time default fallback — verified on device). Flashed.
 2026-12-01: **Root cause of the "sequencer dies after the first note / Space dead / pattern reverts to p01" bug found and fixed:** `s_held[kKeyMapCount]` (14 elements) was indexed by ASCII char code in the piano-key loop — `s_held['z']` wrote ~94 bytes past the array, corrupting neighboring globals (keyboard edge state, page state, loop timers). Landmine present since Phase 2; activated when Phase 10/11 reshuffled the global layout. Fixed by indexing `s_held` by map position everywhere. Verified on device with a live 160 s serial capture: patterns stick across page switches ([ ]→p2..p6 and back), the sequencer runs all steps (playhead s4→s9, load ~18-21%), Space stops it, song chains advance p01→p02 with loop, `[nvs] save ok` (CSY6 config now persisted), zero underruns, no reboots.
 2026-12-01: **Phase 12 (SD bring-up spike) complete:** the ADV's microSD is a dedicated 1-bit SDMMC bus (CLK40/CMD14/D0/39, D3=12 pull-up) — not shared with the display SPI. New `sd_card.{h,cpp}` (SD_MMC 1-bit, lazy idempotent mount). Boot spike on the real card: 1886 MB SDSC mounted, 256 KB write 569 KB/s / read 2583 KB/s / verify OK, underruns 0, audio load unchanged. Phase 13 (JSON import/export) next.
+2026-12-01: **Phase 13 implemented** (SD page in TAB cycle: JSON round-trip of patterns p01-p50 / song / fx via hand-rolled writer + tolerant reader; per-slot `seq_pat_*` accessors; ENTER=load, w=save; import applies pattern-only, meta informational). Flashed; compile verified. Remaining: user round-trip test on device.

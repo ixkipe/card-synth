@@ -44,6 +44,15 @@ void seq_set_step_offset(int step, int osc, int8_t semitones); // -36..+36
 int8_t seq_step_offset(int step, int osc);
 void seq_set_step_offset_all(int step, int delta); // add delta to all 3 oscs
 
+// per-slot access for the SD import/export (slot 0..kPatternCount-1);
+// each setter clamps and refreshes the tamper shadow
+int8_t  seq_pat_step_offset(int slot, int step, int osc);
+bool    seq_pat_step_muted(int slot, int step);
+uint8_t seq_pat_root(int slot);
+void    seq_pat_set_step_offset(int slot, int step, int osc, int8_t v);
+void    seq_pat_set_step_mute(int slot, int step, bool muted);
+void    seq_pat_set_root(int slot, uint8_t note);
+
 void seq_toggle_mute(int step);      // rest: step makes no sound
 void seq_set_mute(int step, bool muted);
 bool seq_step_muted(int step);

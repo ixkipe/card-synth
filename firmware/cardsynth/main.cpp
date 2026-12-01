@@ -43,6 +43,12 @@
 //   o               loop on/off (off = stop at the end of the chain)
 //   w               save: all 50 patterns + patch/FX config + song -> NVS
 //   TAB / ESC       leave the page (ESC also panics)
+// SD page (file list on the card; file name = slot for pattern files):
+//   up / down       move the cursor (song, fx, p01..p50)
+//   left / right    scroll by 8 rows
+//   ENTER           load the selected file into the synth
+//   w               save the selected resource to the card
+//   TAB / ESC       leave the page (ESC also panics)
 //   o               cycle step scale 1/1 .. 1/16 (default 1/16)
 //   - / =           tempo -/+ 1 BPM (with shift: -/+ 10)
 //   [ / ]           select pattern 1..10 (RAM slots; NVS in Phase 5)
@@ -63,6 +69,7 @@
 #include "sequencer.h"
 #include "usb_midi.h"
 #include "sd_card.h"
+#include "sd_files.h"
 #include "diag.h"
 
 #include <Arduino.h>
@@ -119,10 +126,10 @@ enum UsbRole : uint8_t { USB_SERIAL = 0, USB_HOST = 1 };
 static uint8_t s_usb_role = USB_SERIAL;
 static bool s_usb_armed = false;         // usb_midi_go() already called
 
-// pages: PLAY / SEQ / PATCH / FX / SONG / USB
+// pages: PLAY / SEQ / PATCH / FX / SONG / SD / USB
 enum Page : uint8_t {
   PAGE_PLAY = 0, PAGE_SEQ = 1, PAGE_PATCH = 2, PAGE_FX = 3,
-  PAGE_SONG = 4, PAGE_USB = 5,
+  PAGE_SONG = 4, PAGE_SD = 5, PAGE_USB = 6,
 };
 static uint8_t s_page = PAGE_PLAY;
 static int    s_sel_osc = 0;         // selected oscillator (0..2)
@@ -140,8 +147,16 @@ static bool   s_fx_dirty = true;
 static bool   s_song_dirty = true;
 static bool   s_play_dirty = true;
 static bool   s_usb_dirty = true;
+static bool   s_sd_dirty = true;
 static uint32_t s_saved_at = 0;      // "SAVED" flash on the page header
 static uint32_t s_vol_flash = 0;     // brief VOL indicator in the header
+// SD page: list index 0 = song.json, 1 = fx.json, 2..51 = pattern p01..p50
+static int    s_sel_sd = 0;
+static int    s_sd_scroll = 0;
+static int    s_sd_sizes[52];        // bytes or -1 (missing); cached on entry
+static char   s_sd_flash[8] = "";    // SAVED / LOADED / FAILED flash label
+static uint32_t s_sd_flash_at = 0;
+static constexpr int kSdRows = 9;    // list rows on screen
 static bool   speaker_ok = false;
 static bool   mute = false;
 
@@ -306,10 +321,58 @@ static void enter_song_page() {
   M5.Display.setTextScroll(false);
 }
 
+// SD list: index 0 = song.json, 1 = fx.json, 2..51 = pattern slots 1..50
+static void sd_refresh_sizes() {
+  s_sd_sizes[0] = sdf_file_size("/card-synth/song.json");
+  s_sd_sizes[1] = sdf_file_size("/card-synth/fx.json");
+  for (int i = 2; i < 52; i++) {
+    char path[48];
+    snprintf(path, sizeof(path), "/card-synth/patterns/p%02d.json", i - 1);
+    s_sd_sizes[i] = sdf_file_size(path);
+  }
+}
+
+static void sd_flash(const char *label) {
+  snprintf(s_sd_flash, sizeof(s_sd_flash), "%s", label);
+  s_sd_flash_at = millis();
+  s_sd_dirty = true;
+}
+
+static void sd_load_item(int idx) {
+  bool ok;
+  if (idx == 0)      ok = sdf_import_song();
+  else if (idx == 1) ok = sdf_import_fx();
+  else {
+    const int slot = idx - 2;
+    ok = sdf_import_pattern(slot);
+    if (ok) { seq_set_pattern(slot); s_seq_dirty = true; }  // jump to it
+  }
+  Serial.printf("[sd] load idx %d: %s\n", idx, ok ? "ok" : "FAILED");
+  sd_flash(ok ? "LOADED" : "FAILED");
+  sd_refresh_sizes();
+}
+
+static void sd_save_item(int idx) {
+  bool ok;
+  if (idx == 0)      ok = sdf_export_song();
+  else if (idx == 1) ok = sdf_export_fx();
+  else               ok = sdf_export_pattern(idx - 2);
+  Serial.printf("[sd] save idx %d: %s\n", idx, ok ? "ok" : "FAILED");
+  sd_flash(ok ? "SAVED" : "FAILED");
+  sd_refresh_sizes();
+}
+
 static void enter_usb_page() {
   s_page = PAGE_USB;
   s_usb_dirty = true;
   M5.Display.setTextScroll(false);
+}
+
+static void enter_sd_page() {
+  s_page = PAGE_SD;
+  s_sd_dirty = true;
+  M5.Display.setTextScroll(false);
+  sd_refresh_sizes();   // one-time (~100 ms of SD stats)
 }
 
 static void cycle_page() {
@@ -317,7 +380,8 @@ static void cycle_page() {
   else if (s_page == PAGE_SEQ) enter_patch_page();
   else if (s_page == PAGE_PATCH) enter_fx_page();
   else if (s_page == PAGE_FX) enter_song_page();
-  else if (s_page == PAGE_SONG) enter_usb_page();
+  else if (s_page == PAGE_SONG) enter_sd_page();
+  else if (s_page == PAGE_SD) enter_usb_page();
   else enter_play_page();
 }
 
@@ -624,6 +688,18 @@ static void handle_keys() {
     if (d.left)  { s_sel_slot = (s_sel_slot + kSongSlots - 1) % kSongSlots; s_song_dirty = true; }
     if (d.up)    { seq_song_set_slot(s_sel_slot, (seq_song_get_slot(s_sel_slot) + 1) % (kPatternCount + 1)); s_song_dirty = true; }
     if (d.down)  { seq_song_set_slot(s_sel_slot, (seq_song_get_slot(s_sel_slot) + kPatternCount) % (kPatternCount + 1)); s_song_dirty = true; }
+    if (esc_e)   { panic(); enter_play_page(); }
+  } else if (s_page == PAGE_SD) {
+    // ---- SD page: file list, ENTER = load, w = save ----
+    for (int i = 0; i < fresh_n; i++) {
+      const char c = fresh[i];
+      if (c == 'w') sd_save_item(s_sel_sd);
+    }
+    if (enter_e) sd_load_item(s_sel_sd);
+    if (d.up)    { s_sel_sd = (s_sel_sd + 51) % 52; s_sd_dirty = true; }
+    if (d.down)  { s_sel_sd = (s_sel_sd + 1) % 52; s_sd_dirty = true; }
+    if (d.right) { s_sel_sd = (s_sel_sd + 8) % 52; s_sd_dirty = true; }
+    if (d.left)  { s_sel_sd = (s_sel_sd + 44) % 52; s_sd_dirty = true; }
     if (esc_e)   { panic(); enter_play_page(); }
   } else if (s_page == PAGE_PATCH) {
     // ---- PATCH page ----
@@ -1022,6 +1098,57 @@ static void draw_song_page() {
 }
 
 // ------------------------------------------------------------------
+// SD page: file list (song, fx, 50 pattern slots); ENTER loads, w saves
+// ------------------------------------------------------------------
+static void draw_sd_page() {
+  s_sd_dirty = false;
+
+  M5.Display.fillScreen(TFT_BLACK);
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.setCursor(0, 0);
+  M5.Display.print("SD      ");
+  if (s_sd_flash[0] && millis() - s_sd_flash_at < 2000) {
+    M5.Display.setTextColor(s_sd_flash[0] == 'F' ? TFT_RED : TFT_GREEN,
+                            TFT_BLACK);
+    M5.Display.printf("%-7s", s_sd_flash);
+  } else {
+    M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    M5.Display.print(sd_mounted() ? "mounted " : "no card ");
+  }
+  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  M5.Display.print("TAB=page");
+
+  // keep the cursor in the visible window
+  if (s_sel_sd < s_sd_scroll) s_sd_scroll = s_sel_sd;
+  if (s_sel_sd >= s_sd_scroll + kSdRows) s_sd_scroll = s_sel_sd - kSdRows + 1;
+
+  for (int row = 0; row < kSdRows; row++) {
+    const int idx = s_sd_scroll + row;
+    if (idx >= 52) break;
+    const int y = 12 + row * 13;
+    const bool sel = (idx == s_sel_sd);
+    M5.Display.fillRect(0, y - 2, M5.Display.width(), 12,
+                        sel ? TFT_NAVY : TFT_BLACK);
+    M5.Display.setCursor(4, y);
+    char name[8];
+    if (idx == 0)      strcpy(name, "song");
+    else if (idx == 1) strcpy(name, "fx");
+    else               snprintf(name, sizeof(name), "p%02d", idx - 1);
+    M5.Display.setTextColor(sel ? TFT_WHITE : TFT_GREENYELLOW,
+                            sel ? TFT_NAVY : TFT_BLACK);
+    M5.Display.printf("%-5s", name);
+    M5.Display.setTextColor(sel ? TFT_WHITE : TFT_DARKGREY,
+                            sel ? TFT_NAVY : TFT_BLACK);
+    if (s_sd_sizes[idx] >= 0) M5.Display.printf("%6ub", s_sd_sizes[idx]);
+    else                      M5.Display.print("   ---");
+  }
+
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(0, 124);
+  M5.Display.print("ent load  w save  ,/. scroll");
+}
+
+// ------------------------------------------------------------------
 // USB page: live USB-MIDI host diagnostics (the serial monitor is gone
 // while host mode owns the port, so this page is the debug channel)
 // ------------------------------------------------------------------
@@ -1096,7 +1223,7 @@ static void draw_status() {
   if (s_boot_hold) {
     if (millis() < 2500) return;
     s_boot_hold = false;
-    s_play_dirty = s_seq_dirty = s_patch_dirty = s_fx_dirty = s_song_dirty = true;
+    s_play_dirty = s_seq_dirty = s_patch_dirty = s_fx_dirty = s_song_dirty = s_sd_dirty = true;
   }
 
   if (s_page == PAGE_PLAY) {
@@ -1107,6 +1234,8 @@ static void draw_status() {
     if (s_fx_dirty) draw_fx_page();
   } else if (s_page == PAGE_SONG) {
     if (s_song_dirty) draw_song_page();
+  } else if (s_page == PAGE_SD) {
+    if (s_sd_dirty) draw_sd_page();
   } else if (s_page == PAGE_USB) {
     draw_usb_page();   // live counters: refresh every pass
   } else if (s_patch_dirty) {
@@ -1179,6 +1308,11 @@ void loop() {
     s_saved_at = 0;
     if (s_page == PAGE_SEQ)  s_seq_dirty = true;
     if (s_page == PAGE_SONG) s_song_dirty = true;
+  }
+  // end of the SD-page SAVED/LOADED/FAILED flash
+  if (s_sd_flash_at && millis() - s_sd_flash_at >= 2000) {
+    s_sd_flash_at = 0;
+    if (s_page == PAGE_SD) s_sd_dirty = true;
   }
   // pattern quick-jump entry ('p' + two digits) times out after 3 s
   if (s_pat_entry && millis() - s_pat_entry_at > 3000) {

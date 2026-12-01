@@ -433,6 +433,53 @@ void seq_set_step_offset_all(int step, int delta) {
   shadow_sync(s_pattern);
 }
 
+// ------------------------------------------------------------------
+// per-slot access for the SD import/export
+static int8_t clamp_off(int v) {
+  if (v < kOffsetMin) return (int8_t)kOffsetMin;
+  if (v > kOffsetMax) return (int8_t)kOffsetMax;
+  return (int8_t)v;
+}
+
+int8_t seq_pat_step_offset(int slot, int step, int osc) {
+  if (slot < 0 || slot >= kPatternCount) return 0;
+  if (step < 0 || step >= kStepCount) return 0;
+  if (osc < 0 || osc >= kOscCount) return 0;
+  return s_patterns[slot].offsets[step][osc];
+}
+
+bool seq_pat_step_muted(int slot, int step) {
+  if (slot < 0 || slot >= kPatternCount) return false;
+  if (step < 0 || step >= kStepCount) return false;
+  return (s_patterns[slot].mute & (uint16_t)(1u << step)) != 0;
+}
+
+uint8_t seq_pat_root(int slot) {
+  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].root : 60;
+}
+
+void seq_pat_set_step_offset(int slot, int step, int osc, int8_t v) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  if (step < 0 || step >= kStepCount) return;
+  if (osc < 0 || osc >= kOscCount) return;
+  s_patterns[slot].offsets[step][osc] = clamp_off(v);
+  shadow_sync(slot);
+}
+
+void seq_pat_set_step_mute(int slot, int step, bool muted) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  if (step < 0 || step >= kStepCount) return;
+  if (muted) s_patterns[slot].mute |=  (uint16_t)(1u << step);
+  else       s_patterns[slot].mute &= ~(uint16_t)(1u << step);
+  shadow_sync(slot);
+}
+
+void seq_pat_set_root(int slot, uint8_t note) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  s_patterns[slot].root = note;
+  shadow_sync(slot);
+}
+
 const void *seq_pattern_ptr() { return &s_patterns[s_pattern]; }
 
 // tamper check: report any byte of the pattern bank that changed without

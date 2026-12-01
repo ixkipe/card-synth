@@ -144,6 +144,27 @@ order, skipping empty slots. Each pattern keeps its own root and rests.
 While the song runs, the pattern selection on the SEQ page follows
 playback — editing edits what you hear.
 
+### SD — files on the card
+
+A new page in the TAB cycle: import/export through the microSD slot as
+human-editable JSON.
+
+| Key | Action |
+|---|---|
+| <kbd>;</kbd> / <kbd>.</kbd> (up/down) | move the cursor: `song`, `fx`, `p01`…`p50` |
+| <kbd>,</kbd> / <kbd>/</kbd> (left/right) | scroll by 8 rows |
+| <kbd>ENTER</kbd> | **load** the selected file into the synth |
+| <kbd>w</kbd> | **save** the selected resource to the card |
+
+- `song` = the 32-slot chain + loop flag → `/card-synth/song.json`
+- `fx` = octaver + bitcrusher → `/card-synth/fx.json`
+- `pNN` = pattern slot NN (steps, rests, root) →
+  `/card-synth/patterns/pNN.json`; **the file name is the slot** — loading
+  `p07` fills slot 7 (and selects it), saving exports the slot 7 data.
+- Pattern files carry a `meta` block (oscillator types, glide) for
+  reference; import applies only the pattern itself.
+- The header flashes `SAVED` / `LOADED` / `FAILED`; no card shows `no card`.
+
 ---
 
 ## USB-MIDI sync (Roland T-8 / S-1)
