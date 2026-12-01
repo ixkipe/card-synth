@@ -36,12 +36,12 @@
 //   shift + ,/.     pattern root +-1 octave (left/right = cursor)
 //   1 / 2 / 3       select oscillator (whose offsets are shown/edited)
 //   TAB / ESC       leave the page (ESC also panics)
-// SONG page (chain of up to 4 patterns, played in slot order):
+// SONG page (chain of up to 32 patterns, played in slot order):
 //   SPACE / ENTER   run-stop the song
-//   1..4 / , .      select slot
+//   1..8 / , .      select slot
 //   ; / .           change the selected slot's pattern (-- = empty)
 //   o               loop on/off (off = stop at the end of the chain)
-//   w               save: all 10 patterns + patch/FX config + song -> NVS
+//   w               save: all 50 patterns + patch/FX config + song -> NVS
 //   TAB / ESC       leave the page (ESC also panics)
 //   o               cycle step scale 1/1 .. 1/16 (default 1/16)
 //   - / =           tempo -/+ 1 BPM (with shift: -/+ 10)
@@ -100,6 +100,10 @@ static const char *kOscShort[3] = { "sq", "saw", "pul" };
 static const char *kOscNames[3] = { "square", "saw", "pulse" };
 
 static int    s_octave = 60;         // root MIDI note of the lowest white key
+// held-state per kKeyMap entry, indexed by i (NOT by the ASCII char: the
+// map holds chars up to 'l' = 108, and s_held[108] would write ~94 bytes
+// past this 14-element array, corrupting neighboring globals — this was
+// the phantom-edit / key-revert bug class, active since Phase 2)
 static bool   s_held[kKeyMapCount] = {};    // physical piano key held
 static uint8_t s_held_note[kKeyMapCount] = {}; // note triggered by that key
 
@@ -259,7 +263,7 @@ static void enter_play_page() {
   // pressed on the SEQ/PATCH pages, where live play is suppressed)
   for (int i = 0; i < kKeyMapCount; i++) {
     uint8_t n = s_held_note[i];
-    if (s_held[(uint8_t)kKeyMap[i].ch] && n <= 127 && !synth_note_is_held(n))
+    if (s_held[i] && n <= 127 && !synth_note_is_held(n))
       synth_note_on(n);
   }
 }
@@ -481,8 +485,8 @@ static void handle_keys() {
   for (int i = 0; i < kKeyMapCount; i++) {
     char ch = kKeyMap[i].ch;
     bool pressed = M5Cardputer.Keyboard.isKeyPressed(ch);
-    if (pressed && !s_held[(uint8_t)ch]) {
-      s_held[(uint8_t)ch] = true;
+    if (pressed && !s_held[i]) {
+      s_held[i] = true;
       s_held_note[i] = (uint8_t)(s_octave + kKeyMap[i].semitone);
       if (s_page == PAGE_PLAY) synth_note_on(s_held_note[i]);
       else if (s_page == PAGE_SEQ) {
@@ -490,8 +494,8 @@ static void handle_keys() {
         Serial.printf("[seq] root -> %s\n", note_name(s_held_note[i]));
         s_seq_dirty = true;
       }
-    } else if (!pressed && s_held[(uint8_t)ch]) {
-      s_held[(uint8_t)ch] = false;
+    } else if (!pressed && s_held[i]) {
+      s_held[i] = false;
       synth_note_off(s_held_note[i]);
     }
   }
@@ -596,14 +600,14 @@ static void handle_keys() {
     // ---- SONG page ----
     for (int i = 0; i < fresh_n; i++) {
       const char c = fresh[i];
-      if (c >= '1' && c <= '4') { s_sel_slot = c - '1'; s_song_dirty = true; }
+      if (c >= '1' && c <= '8') { s_sel_slot = c - '1'; s_song_dirty = true; }
       if (c == 'o') { seq_song_set_loop(!seq_song_loop()); s_song_dirty = true; }
       if (c == 'w') save_all();
       if (c == ' ') { seq_user_song_run(!seq_song_playing()); s_song_dirty = true; }
     }
     if (enter_e) { seq_user_song_run(!seq_song_playing()); s_song_dirty = true; }
-    if (d.right) { s_sel_slot = (s_sel_slot + 1) & 3; s_song_dirty = true; }
-    if (d.left)  { s_sel_slot = (s_sel_slot + 3) & 3; s_song_dirty = true; }
+    if (d.right) { s_sel_slot = (s_sel_slot + 1) % kSongSlots; s_song_dirty = true; }
+    if (d.left)  { s_sel_slot = (s_sel_slot + kSongSlots - 1) % kSongSlots; s_song_dirty = true; }
     if (d.up)    { seq_song_set_slot(s_sel_slot, (seq_song_get_slot(s_sel_slot) + 1) % (kPatternCount + 1)); s_song_dirty = true; }
     if (d.down)  { seq_song_set_slot(s_sel_slot, (seq_song_get_slot(s_sel_slot) + kPatternCount) % (kPatternCount + 1)); s_song_dirty = true; }
     if (esc_e)   { panic(); enter_play_page(); }
@@ -741,7 +745,7 @@ static void draw_play_dynamic() {
     M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   } else if (seq_song_playing()) {
     M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
-    M5.Display.printf("SONG %d/4%s", seq_song_pos() + 1, seq_song_loop() ? "*" : "");
+    M5.Display.printf("SONG %d/32%s", seq_song_pos() + 1, seq_song_loop() ? "*" : "");
   } else if (seq_running()) {
     M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
     M5.Display.printf("RUN p%d", seq_pattern() + 1);
@@ -964,24 +968,37 @@ static void draw_song_page() {
     M5.Display.print(" SAVED");
   }
 
-  // the 4 chain slots
-  for (int i = 0; i < 4; i++) {
-    const int x = 4 + i * 56;
-    const bool sel = (i == s_sel_slot);
-    M5.Display.fillRect(x, 14, 54, 12, sel ? TFT_NAVY : TFT_BLACK);
-    M5.Display.setCursor(x, 16);
-    M5.Display.setTextColor(sel ? TFT_WHITE : TFT_GREENYELLOW,
-                            sel ? TFT_NAVY : TFT_BLACK);
-    const int pat = seq_song_get_slot(i);
-    if (pat) M5.Display.printf("%d:p%02d", i + 1, pat);
-    else     M5.Display.printf("%d:--", i + 1);
+  // slot viewport: 2 rows x 8 cells of the 32-slot chain; the view follows
+  // the cursor (slots 17-32 live on the second page). Each cell shows the
+  // slot's pattern number (-- = empty). navy bg = cursor, yellow = the
+  // slot playing now (when on this page).
+  const int base = (s_sel_slot / 16) * 16;
+  const int pos = seq_song_pos();
+  for (int row = 0; row < 2; row++) {
+    for (int col = 0; col < 8; col++) {
+      const int slot = base + row * 8 + col;
+      const int x = 4 + col * 29;
+      const int y = 14 + row * 14;
+      const bool sel = (slot == s_sel_slot);
+      const bool play = (pos >= 0 && slot == pos);
+      M5.Display.fillRect(x, y - 2, 28, 12, sel ? TFT_NAVY : TFT_BLACK);
+      M5.Display.setCursor(x, y);
+      const int pat = seq_song_get_slot(slot);
+      M5.Display.setTextColor(play ? TFT_YELLOW
+                                   : (sel ? TFT_WHITE
+                                          : (pat ? TFT_GREENYELLOW : TFT_DARKGREY)),
+                              sel ? TFT_NAVY : TFT_BLACK);
+      if (pat) M5.Display.printf("%02d", pat);
+      else     M5.Display.print("--");
+    }
   }
 
-  const int pos = seq_song_pos();
   M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
-  M5.Display.setCursor(0, 32);
-  M5.Display.printf("loop %s   pos %s", seq_song_loop() ? "on " : "off",
-                    pos >= 0 ? (String("slot ") + (pos + 1)).c_str() : "-");
+  M5.Display.setCursor(0, 44);
+  M5.Display.printf("loop %s  pos %s  %02d-%02d",
+                    seq_song_loop() ? "on " : "off",
+                    pos >= 0 ? (String("slot ") + (pos + 1)).c_str() : "-",
+                    base + 1, base + 16);
 
   M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
   M5.Display.setCursor(0, 62);

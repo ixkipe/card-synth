@@ -160,13 +160,15 @@ one octave up (C4+E4+G4 → also C5+E5+G5), and the **+2 mode is removed**.
 - Deliverable: 50 patterns, same save/load behavior.
 
 ### Phase 11 — Song chain 4 → 32 slots
-- [ ] Engine: `s_song[4]` → `s_song[32]`; `song_advance()` and the SPP slot
-      mapping walk 32 slots; slot values 0/1..50 unchanged.
-- [ ] UI: SONG page draws a **2×8 slot grid** (patterned after the SEQ step
-      grid), cursor moves on all four D-pad directions; keep run/loop/save.
-- [ ] Persistence: `SavedConfig.song[4]` → `song[32]`; **bump `kCfgMagic`**
-      ("CSY5" → "CSY6") — old configs fall back to defaults (song + FX +
-      patch reload from defaults once; patterns unaffected).
+- [x] Engine: `s_song[4]` → `s_song[32]` (`kSongSlots`); `song_advance()` and
+      the SPP slot mapping walk 32 slots; slot values 0/1..50 unchanged.
+- [x] UI: SONG page draws a **2×8 slot grid** (pattern number / `--` per cell,
+      navy = cursor, yellow = playing slot), cursor wraps over all 32 on
+      left/right; digit keys 1–8 select slots; run/loop/save kept.
+- [x] Persistence: `SavedConfig.song[4]` → `song[32]`; **`kCfgMagic` bumped**
+      ("CSY5" → "CSY6") — old configs fall back to defaults with a clear
+      serial note (verified on device: `[nvs] old-format config ignored
+      (CSY5)`). Patterns unaffected (bank blob).
 - Deliverable: 32-pattern chains, loop optional.
 
 ### Phase 12 — SD card bring-up (spike)
@@ -218,3 +220,5 @@ Cardputer ADV: microSD on SPI, 8 MB PSRAM, 8 MB flash, no RTC.
 2026-12-01: **Phase 9 implemented** (SEQ: SAVED flash with self-clear, `a` ALL-edit, shift+left/right root octave; D-pad reads shifted variants). Flashed.
 2026-12-01: **Heartbeat now prints the render load** (`load=` EMA + `max=`) — PLAN.md assumed the figures were printed but they never were.
 2026-12-01: **Phase 10 implemented** (50 patterns, single NVS bank blob with legacy patN migration, `p`+two-digit quick-jump, two-digit displays). Flashed; legacy load verified on device. Remaining: user presses `w` once to complete the NVS migration (bank write + legacy key removal).
+2026-12-01: **Phase 11 implemented** (32-slot song chain, SONG page 2×8 grid, digits 1–8, CSY6 config with one-time default fallback — verified on device). Flashed.
+2026-12-01: **Root cause of the "sequencer dies after the first note / Space dead / pattern reverts to p01" bug found and fixed:** `s_held[kKeyMapCount]` (14 elements) was indexed by ASCII char code in the piano-key loop — `s_held['z']` wrote ~94 bytes past the array, corrupting neighboring globals (keyboard edge state, page state, loop timers). Landmine present since Phase 2; activated when Phase 10/11 reshuffled the global layout. Fixed by indexing `s_held` by map position everywhere. Verified on device with a live 160 s serial capture: patterns stick across page switches ([ ]→p2..p6 and back), the sequencer runs all steps (playhead s4→s9, load ~18-21%), Space stops it, song chains advance p01→p02 with loop, `[nvs] save ok` (CSY6 config now persisted), zero underruns, no reboots.

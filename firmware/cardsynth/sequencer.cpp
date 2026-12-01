@@ -49,8 +49,9 @@ static bool s_ext = false;                  // master drives the steps now
 static bool s_first_clock = false;          // arm: next clock fires the step
 static int  s_clk = 0;                      // clocks since the last boundary
 
-// song mode: chain of up to 4 patterns (0 = empty slot, 1..10 = pattern)
-static uint8_t s_song[4]     = {0, 0, 0, 0};
+// song mode: chain of up to kSongSlots patterns (0 = empty slot, 1..50 =
+// pattern)
+static uint8_t s_song[kSongSlots];
 static bool    s_song_loop   = false;
 static bool    s_song_mode   = false;       // playing the song (vs one pattern)
 static int     s_song_pos    = -1;          // current song slot
@@ -70,7 +71,7 @@ void seq_init() {
   s_running = false;
   s_song_mode = false;
   s_song_pos = -1;
-  for (int i = 0; i < 4; i++) s_song[i] = 0;
+  for (int i = 0; i < kSongSlots; i++) s_song[i] = 0;
   s_song_loop = false;
   s_next_us = 0;
   s_ext = false;
@@ -108,8 +109,8 @@ static void ext_transport_start(int step, int song_slot) {
     } else {
       // plain master START: the chain plays from the first filled slot
       int n = 0;
-      while (n < 4 && s_song[n] == 0) n++;
-      if (n < 4) {
+      while (n < kSongSlots && s_song[n] == 0) n++;
+      if (n < kSongSlots) {
         s_song_pos = n;
         s_pattern = s_song[n] - 1;
       } else {
@@ -171,9 +172,9 @@ static void midi_pump() {
           const int whole = spp / spp16_per_step();
           step = whole % kStepCount;
           if (s_song_mode) {
-            int filled[4];
+            int filled[kSongSlots];
             int nf = 0;
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < kSongSlots; i++)
               if (s_song[i]) filled[nf++] = i;
             if (nf > 0) slot = filled[(whole / kStepCount) % nf];
           }
@@ -217,7 +218,8 @@ static void fire_step(int step) {
   synth_seq_trigger(root);
 }
 
-// advance to the next filled song slot (order 0..3, optional loop);
+// advance to the next filled song slot (order 0..kSongSlots-1, optional
+// loop); returns false when the chain ends without looping
 // returns false when the chain ends without looping
 
 void seq_tick() {
@@ -260,16 +262,16 @@ void seq_tick() {
   }
 }
 
-// advance to the next filled song slot (order 0..3, optional loop);
-// returns false when the chain ends without looping
+// advance to the next filled song slot (order 0..kSongSlots-1, optional
+// loop); returns false when the chain ends without looping
 static bool song_advance() {
   int n = s_song_pos + 1;
-  while (n < 4 && s_song[n] == 0) n++;
-  if (n >= 4 && s_song_loop) {
+  while (n < kSongSlots && s_song[n] == 0) n++;
+  if (n >= kSongSlots && s_song_loop) {
     n = 0;
-    while (n < 4 && s_song[n] == 0) n++;
+    while (n < kSongSlots && s_song[n] == 0) n++;
   }
-  if (n >= 4) return false;
+  if (n >= kSongSlots) return false;
   s_song_pos = n;
   s_pattern = s_song[n] - 1;     // edits follow what is heard
   return true;
@@ -324,8 +326,8 @@ bool seq_user_song_run(bool run) {
   if (usb_midi_attached()) {
     if (s_ext) return true;
     int n = 0;
-    while (n < 4 && s_song[n] == 0) n++;
-    if (n >= 4) return false;      // nothing chained
+    while (n < kSongSlots && s_song[n] == 0) n++;
+    if (n >= kSongSlots) return false;      // nothing chained
     portENTER_CRITICAL(&s_seq_mux);
     s_song_mode = true;
     portEXIT_CRITICAL(&s_seq_mux);
@@ -338,14 +340,14 @@ bool seq_user_song_run(bool run) {
 // ------------------------------------------------------------------
 // song mode
 void seq_song_set_slot(int slot, int pattern) {
-  if (slot < 0 || slot >= 4) return;
+  if (slot < 0 || slot >= kSongSlots) return;
   if (pattern < 0) pattern = 0;
   if (pattern > kPatternCount) pattern = kPatternCount;
   s_song[slot] = (uint8_t)pattern;
 }
 
 int seq_song_get_slot(int slot) {
-  return (slot >= 0 && slot < 4) ? s_song[slot] : 0;
+  return (slot >= 0 && slot < kSongSlots) ? s_song[slot] : 0;
 }
 
 void seq_song_set_loop(bool loop) { s_song_loop = loop; }
@@ -354,8 +356,8 @@ bool seq_song_loop() { return s_song_loop; }
 bool seq_song_run(bool run) {
   if (run) {
     int n = 0;
-    while (n < 4 && s_song[n] == 0) n++;
-    if (n >= 4) return false;            // nothing chained
+    while (n < kSongSlots && s_song[n] == 0) n++;
+    if (n >= kSongSlots) return false;            // nothing chained
     portENTER_CRITICAL(&s_seq_mux);
     s_song_mode = true;
     s_song_pos = n;
@@ -488,7 +490,9 @@ int seq_playhead() { return s_playhead; }
 // (written only on an explicit user save to spare flash wear; loaded once
 // at boot). Legacy saves stored 10 per-pattern blobs ("pat0".."pat9");
 // they are loaded once and dropped from NVS on the next save.
-static constexpr uint32_t kCfgMagic = 0x43535935;   // "CSY5"
+// CSY6: song chain grew to kSongSlots slots — old CSY5 configs fall back
+// to defaults (song/patch/FX only; patterns live in the bank blob).
+static constexpr uint32_t kCfgMagic = 0x43535936;   // "CSY6"
 static bool s_nvs_legacy = false;   // loaded from the legacy patN format
 
 struct SavedConfig {
@@ -501,7 +505,7 @@ struct SavedConfig {
   int32_t  octaver;
   int32_t  crush_bits;
   int32_t  crush_hold;
-  uint8_t  song[4];
+  uint8_t  song[kSongSlots];
   uint8_t  song_loop;
 };
 
@@ -523,7 +527,7 @@ bool seq_nvs_save() {
   cfg.octaver = synth_octaver();
   cfg.crush_bits = synth_crush_bits();
   cfg.crush_hold = synth_crush_hold();
-  for (int i = 0; i < 4; i++) cfg.song[i] = s_song[i];
+  for (int i = 0; i < kSongSlots; i++) cfg.song[i] = s_song[i];
   cfg.song_loop = s_song_loop ? 1 : 0;
   if (ok) ok = prefs.putBytes("cfg", &cfg, sizeof(cfg)) > 0;
   // legacy migration: the per-pattern blobs are dead weight once the bank
@@ -565,6 +569,8 @@ bool seq_nvs_load() {
   SavedConfig cfg;
   size_t n = prefs.getBytes("cfg", &cfg, sizeof(cfg));
   const bool have_cfg = (n == sizeof(cfg)) && (cfg.magic == kCfgMagic);
+  if (!have_cfg && n > 0)
+    Serial.println("[nvs] old-format config ignored (CSY5) - song/patch/FX at defaults this boot");
   prefs.end();
 
   if (have_cfg) {
@@ -583,7 +589,7 @@ bool seq_nvs_load() {
     synth_set_octaver(oct);
     synth_set_crush_bits(cfg.crush_bits);
     synth_set_crush_hold(cfg.crush_hold);
-    for (int i = 0; i < 4; i++) s_song[i] = cfg.song[i];
+    for (int i = 0; i < kSongSlots; i++) s_song[i] = cfg.song[i];
     s_song_loop = cfg.song_loop != 0;
   }
   return loaded > 0 || have_cfg;

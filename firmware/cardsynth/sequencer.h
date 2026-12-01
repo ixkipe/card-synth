@@ -12,6 +12,7 @@
 namespace cardsynth {
 
 constexpr int kPatternCount = 50;
+constexpr int kSongSlots    = 32;
 constexpr int kStepCount    = 16;
 
 void seq_init();

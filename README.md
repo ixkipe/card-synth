@@ -4,7 +4,7 @@ A monophonic synthesizer with a built-in 16-step sequencer for the
 [M5Stack Cardputer ADV](https://shop.m5stack.com/). One key press gives you
 a three-oscillator chord; the sequencer walks per-oscillator pitch offsets
 on top of the played note; an octaver and a bitcrusher finish the signal.
-Patterns save to flash; up to four can be chained into a song.
+Patterns save to flash; up to 32 can be chained into a song.
 
 > Spec: see `spec.md` · Development status: `PLAN.md` ·
 > Library patches: `PATCHES.md`
@@ -22,7 +22,7 @@ Patterns save to flash; up to four can be chained into a song.
 - **FX** — octaver (+1 octave, a copy of **each** of the 3 oscillators) and
   bitcrusher (bit depth 2–16 + sample-hold 1–64 samples)
 - **50 pattern slots** in flash (NVS) + patch/FX/song settings
-- **Song mode** — chain up to 4 patterns, optional loop
+- **Song mode** — chain up to 32 patterns, optional loop
 - **USB-MIDI sync (IN)** — plug a Roland T-8/S-1 into the USB-C port and the
   sequencer follows its clock: MIDI clock drives the tempo, START/STOP
   drive the transport; your own tempo returns when the device disconnects
@@ -130,13 +130,13 @@ Inactive FX show dimmed.
 
 ### SONG — pattern chains
 
-Chain up to 4 patterns; they play back-to-back in slot order, skipping
-empty slots. Each pattern keeps its own root and rests.
+Chain up to 32 patterns in a 2×8 slot grid; they play back-to-back in slot
+order, skipping empty slots. Each pattern keeps its own root and rests.
 
 | Key | Action |
 |---|---|
 | <kbd>SPACE</kbd> / <kbd>ENTER</kbd> | run / stop the song |
-| <kbd>1</kbd>–<kbd>4</kbd> or <kbd>,</kbd> / <kbd>/</kbd> | select slot |
+| <kbd>1</kbd>–<kbd>8</kbd> or <kbd>,</kbd> / <kbd>/</kbd> | select slot |
 | <kbd>;</kbd> / <kbd>.</kbd> | slot's pattern −/+ (`--` = empty) |
 | <kbd>o</kbd> | loop on/off (off = stop at the end of the chain) |
 | <kbd>w</kbd> | save everything to flash |
