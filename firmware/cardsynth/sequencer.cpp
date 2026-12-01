@@ -420,6 +420,17 @@ void seq_set_step_offset(int step, int osc, int8_t semitones) {
   shadow_sync(s_pattern);
 }
 
+void seq_set_step_offset_all(int step, int delta) {
+  if (step < 0 || step >= kStepCount) return;
+  for (int o = 0; o < kOscCount; o++) {
+    int off = (int)s_patterns[s_pattern].offsets[step][o] + delta;
+    if (off < kOffsetMin) off = kOffsetMin;
+    if (off > kOffsetMax) off = kOffsetMax;
+    s_patterns[s_pattern].offsets[step][o] = (int8_t)off;
+  }
+  shadow_sync(s_pattern);
+}
+
 const void *seq_pattern_ptr() { return &s_patterns[s_pattern]; }
 
 // tamper check: report any byte of the pattern bank that changed without
@@ -473,9 +484,12 @@ bool seq_step_muted(int step) {
 int seq_playhead() { return s_playhead; }
 
 // ------------------------------------------------------------------
-// persistence: 10 patterns + config + song in NVS (written only on an
-// explicit user save to spare flash wear; loaded once at boot)
+// persistence: all 50 patterns in ONE NVS bank blob + config + song in NVS
+// (written only on an explicit user save to spare flash wear; loaded once
+// at boot). Legacy saves stored 10 per-pattern blobs ("pat0".."pat9");
+// they are loaded once and dropped from NVS on the next save.
 static constexpr uint32_t kCfgMagic = 0x43535935;   // "CSY5"
+static bool s_nvs_legacy = false;   // loaded from the legacy patN format
 
 struct SavedConfig {
   uint32_t magic;
@@ -495,8 +509,7 @@ bool seq_nvs_save() {
   Preferences prefs;
   if (!prefs.begin("cardsynth", false)) return false;
   bool ok = true;
-  for (int i = 0; i < kPatternCount && ok; i++)
-    ok = prefs.putBytes(("pat" + String(i)).c_str(), &s_patterns[i], sizeof(Pattern)) > 0;
+  ok = prefs.putBytes("bank", s_patterns, sizeof(s_patterns)) > 0;
 
   SavedConfig cfg = {};
   cfg.magic = kCfgMagic;
@@ -513,6 +526,13 @@ bool seq_nvs_save() {
   for (int i = 0; i < 4; i++) cfg.song[i] = s_song[i];
   cfg.song_loop = s_song_loop ? 1 : 0;
   if (ok) ok = prefs.putBytes("cfg", &cfg, sizeof(cfg)) > 0;
+  // legacy migration: the per-pattern blobs are dead weight once the bank
+  // blob exists — drop them on this save
+  if (ok && s_nvs_legacy) {
+    for (int i = 0; i < 10; i++) prefs.remove(("pat" + String(i)).c_str());
+    s_nvs_legacy = false;
+    Serial.println("[nvs] legacy patN blobs removed (bank format now)");
+  }
   prefs.end();
   return ok;
 }
@@ -522,14 +542,24 @@ bool seq_nvs_load() {
   if (!prefs.begin("cardsynth", true)) return false;
 
   int loaded = 0;
-  for (int i = 0; i < kPatternCount; i++) {
-    Pattern p;
-    size_t n = prefs.getBytes(("pat" + String(i)).c_str(), &p, sizeof(Pattern));
-    if (n == sizeof(Pattern)) {
-      s_patterns[i] = p;
-      shadow_sync(i);
-      loaded++;
+  // bank blob first (50 patterns in one putBytes); legacy saves fall back
+  // to the per-pattern pat0..pat9 blobs
+  size_t nb = prefs.getBytes("bank", s_patterns, sizeof(s_patterns));
+  if (nb == sizeof(s_patterns)) {
+    loaded = kPatternCount;
+    for (int i = 0; i < kPatternCount; i++) shadow_sync(i);
+  } else {
+    for (int i = 0; i < 10; i++) {
+      Pattern p;
+      size_t n = prefs.getBytes(("pat" + String(i)).c_str(), &p, sizeof(Pattern));
+      if (n == sizeof(Pattern)) {
+        s_patterns[i] = p;
+        shadow_sync(i);
+        loaded++;
+      }
     }
+    s_nvs_legacy = loaded > 0;
+    if (s_nvs_legacy) Serial.println("[nvs] legacy patN blobs loaded");
   }
 
   SavedConfig cfg;

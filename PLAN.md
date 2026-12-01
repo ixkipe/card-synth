@@ -131,25 +131,32 @@ one octave up (C4+E4+G4 → also C5+E5+G5), and the **+2 mode is removed**.
 - Deliverable: octaver thickens the whole 3-osc chord, CPU + gain verified.
 
 ### Phase 9 — Pattern editor quick wins
-- [ ] SEQ page: display **SAVED** in the header for 2 s after `w`, same
-      behavior as the SONG page (`s_saved_at` already exists).
-- [ ] SEQ page: linked step edit — key `a` toggles **ALL** editing (same delta
+- [x] SEQ page: display **SAVED** in the header for 2 s after `w`, same
+      behavior as the SONG page (`s_saved_at` already exists). The label now
+      clears itself after the 2 s (one forced redraw) — this also fixes the
+      SONG page's SAVED lingering until the next keypress.
+- [x] SEQ page: linked step edit — key `a` toggles **ALL** editing (same delta
       applied to all 3 oscillators at the cursor step, rests unchanged).
-      `ALL` indicator in the SEQ header when active. Needs
-      `seq_set_step_offset_all()` in the sequencer.
-- [ ] SEQ page: root octave −1/0/+1 — **shift + , / .** (left/right) adds
-      ±12 to the pattern root (clamped to the MIDI range), header shows the
-      octave offset; piano keys still set the root directly as before.
+      `ALL` indicator in the SEQ header when active. Added
+      `seq_set_step_offset_all()` in the sequencer. Shifted D-pad variants
+      (`: > < ?`) now also register, so shift+plain-key works.
+- [x] SEQ page: root octave −1/0/+1 — **shift + , / .** (left/right) adds
+      ±12 to the pattern root (clamped to the MIDI range); the root's note
+      name (with octave number) updates in the header. Piano keys still set
+      the root directly as before.
 - Deliverable: faster step programming, no page flips.
 
 ### Phase 10 — 50 pattern slots (NVS)
-- [ ] `kPatternCount` 10 → 50 (RAM +2.6 KB; song slot values stay uint8).
-- [ ] Persistence: replace the per-pattern `patN` blobs with one ~2.6 KB
-      **bank blob** (`putBytes` once per save); keep manual saves to spare
-      flash wear.
-- [ ] UI: `[` / `]` still cycle; add **quick-jump** — press `p` then two
-      digits (`p 1 2` → pattern 12); header shows `pNN` two digits.
-- [ ] SEQ page grid/labels checked at 50 slots (no layout overflow).
+- [x] `kPatternCount` 10 → 50 (RAM +4 KB incl. shadow; song slot values stay
+      uint8). Global RAM 10%.
+- [x] Persistence: single ~2.6 KB **bank blob** per save; legacy 10-slot
+      `patN` saves load once and are dropped from NVS on the next save
+      (verified on device: `[nvs] legacy patN blobs loaded`).
+- [x] UI: `[` / `]` still cycle; quick-jump `p` + two digits (digits captured
+      during entry, 3 s timeout, other keys cancel); header shows `pNN` and
+      a `p__`/`pN_` prompt while entering; PLAY strip / SONG slots /
+      heartbeat all two digits.
+- [x] SEQ page grid/labels checked at 50 slots (no layout overflow).
 - Deliverable: 50 patterns, same save/load behavior.
 
 ### Phase 11 — Song chain 4 → 32 slots
@@ -207,3 +214,7 @@ Cardputer ADV: microSD on SPI, 8 MB PSRAM, 8 MB flash, no RTC.
 2026-11-30: Spec changed to monophonic (3 oscs, per-osc sequenced offsets, octaver). Plan rewritten. Phases 0–5 complete; Phase 6 (polish) next, then Phase 7 (MIDI). CPU headroom is a non-issue: 3 oscs + octaver (2 oscs) + bitcrusher ≈ well under 10% of core 1.
 2026-12-01: Phase 7 (USB-MIDI on-device test) **on hold** — hardware block, resumes when the master device is purchased. Feature batch from todo.md planned as Phases 8–14: per-osc +1-only octaver (folded with Phase 6 gain staging), pattern-editor quick wins, 50 patterns, 32-slot song, SD bring-up spike, JSON import/export, normalized GUID-named WAV export. Awaiting go for development.
 2026-12-01: **Phase 8 implemented** (octaver per-osc +1 only, +2 mode removed, gain staged). Compile verified; remaining: on-device listening + heartbeat CPU check.
+2026-12-01: **Phase 8 follow-up on device:** the octaver's layer increments were never snapped on no-glide note changes (only on enable / during glide) — layers kept sounding the pitch they had when the octaver was switched on. Fixed with `voice_snap_increments()` used by all three no-glide note-change paths. Fixed on device.
+2026-12-01: **Phase 9 implemented** (SEQ: SAVED flash with self-clear, `a` ALL-edit, shift+left/right root octave; D-pad reads shifted variants). Flashed.
+2026-12-01: **Heartbeat now prints the render load** (`load=` EMA + `max=`) — PLAN.md assumed the figures were printed but they never were.
+2026-12-01: **Phase 10 implemented** (50 patterns, single NVS bank blob with legacy patN migration, `p`+two-digit quick-jump, two-digit displays). Flashed; legacy load verified on device. Remaining: user presses `w` once to complete the NVS migration (bank write + legacy key removal).

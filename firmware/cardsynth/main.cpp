@@ -31,6 +31,9 @@
 //   y / u           same offset -12 / +12
 //   r               toggle rest (mute) at the cursor step: the step
 //                   makes no sequencer sound (shown as ---)
+//   a               toggle ALL-edit: one delta edits all 3 oscillators
+//                   at the cursor step (header shows ALL)
+//   shift + ,/.     pattern root +-1 octave (left/right = cursor)
 //   1 / 2 / 3       select oscillator (whose offsets are shown/edited)
 //   TAB / ESC       leave the page (ESC also panics)
 // SONG page (chain of up to 4 patterns, played in slot order):
@@ -120,6 +123,12 @@ static uint8_t s_page = PAGE_PLAY;
 static int    s_sel_osc = 0;         // selected oscillator (0..2)
 static int    s_sel_step = 0;        // SEQ: cursor step (0..15)
 static int    s_sel_slot = 0;        // SONG: cursor slot (0..3)
+// SEQ pattern quick-jump: 'p' then two digits (p 1 2 -> pattern 12).
+// While entering, digits are captured (1-3 lose the osc-select role for
+// those two keys); any other key or a 3 s timeout cancels the entry.
+static int    s_pat_entry = 0;       // 0 off; 1 = first digit due; 2 = second due
+static int    s_pat_digits = 0;      // first digit typed
+static uint32_t s_pat_entry_at = 0;
 static bool   s_patch_dirty = true;
 static bool   s_seq_dirty = true;
 static bool   s_fx_dirty = true;
@@ -346,7 +355,16 @@ static void usb_role_toggle() {
 
 // ------------------------------------------------------------------
 // SEQ page helpers
+static bool s_link_edit = false;   // 'a': one delta edits all 3 oscs at once
+
 static void seq_edit_offset(int delta) {
+  if (s_link_edit) {
+    seq_set_step_offset_all(s_sel_step, delta);
+    Serial.printf("[seq] edit p%d s%02d ALL %+d\n",
+                  seq_pattern() + 1, s_sel_step + 1, delta);
+    s_seq_dirty = true;
+    return;
+  }
   int off = (int)seq_step_offset(s_sel_step, s_sel_osc) + delta;
   if (off > kOffsetMax) off = kOffsetMax;
   if (off < kOffsetMin) off = kOffsetMin;
@@ -363,6 +381,16 @@ static void seq_edit_offset(int delta) {
 
 static void seq_cycle_scale() {
   seq_set_scale((seq_scale() + 1) % 5);
+  s_seq_dirty = true;
+}
+
+// root octave: shift + left/right moves the pattern root by a full octave
+static void seq_root_octave(int delta) {
+  int r = (int)seq_root() + delta;
+  if (r < 0)   r = 0;
+  if (r > 127) r = 127;
+  seq_set_root((uint8_t)r);
+  Serial.printf("[seq] root -> %s (%+d)\n", note_name((uint8_t)r), delta);
   s_seq_dirty = true;
 }
 
@@ -396,10 +424,10 @@ struct Dpad { bool up, down, left, right; };
 static Dpad read_dpad(const Keyboard_Class::KeysState &st) {
   Dpad d = { st.up, st.down, st.left, st.right };
   for (auto c : st.word) {
-    if      (c == ';') d.up = true;
-    else if (c == '.') d.down = true;
-    else if (c == ',') d.left = true;
-    else if (c == '/') d.right = true;
+    if      (c == ';' || c == ':') d.up = true;    // ':' = shift + ';'
+    else if (c == '.' || c == '>') d.down = true;  // '>' = shift + '.'
+    else if (c == ',' || c == '<') d.left = true;  // '<' = shift + ','
+    else if (c == '/' || c == '?') d.right = true; // '?' = shift + '/'
   }
   return d;
 }
@@ -509,9 +537,38 @@ static void handle_keys() {
     if (enter_e) { seq_user_run(!seq_running()); s_seq_dirty = true; }
     for (int i = 0; i < fresh_n; i++) {
       const char c = fresh[i];
+      if (s_pat_entry) {
+        s_pat_entry_at = millis();
+        if (c >= '0' && c <= '9') {
+          if (s_pat_entry == 1) {
+            s_pat_digits = c - '0';
+            s_pat_entry = 2;
+          } else {
+            const int p = s_pat_digits * 10 + (c - '0');
+            if (p >= 1 && p <= kPatternCount) {
+              seq_set_pattern(p - 1);
+              Serial.printf("[seq] pat -> p%02d\n", p);
+            } else {
+              Serial.printf("[seq] pat p%02d out of range\n", p);
+            }
+            s_pat_entry = 0;
+          }
+        } else {
+          s_pat_entry = 0;   // any other key cancels; falls through below
+        }
+        s_seq_dirty = true;
+        if (c >= '0' && c <= '9') continue;
+      }
+      if (c == 'p') {
+        s_pat_entry = 1;
+        s_pat_entry_at = millis();
+        s_seq_dirty = true;
+        continue;
+      }
       if (c == '1') { s_sel_osc = 0; s_seq_dirty = true; }
       if (c == '2') { s_sel_osc = 1; s_seq_dirty = true; }
       if (c == '3') { s_sel_osc = 2; s_seq_dirty = true; }
+      if (c == 'a') { s_link_edit = !s_link_edit; s_seq_dirty = true; }
       if (c == 'o') seq_cycle_scale();
       if (c == 'y') seq_edit_offset(-12);
       if (c == 'u') seq_edit_offset(+12);
@@ -523,8 +580,15 @@ static void handle_keys() {
       if (c == 'w') save_all();
       if (c == ' ') { seq_user_run(!seq_running()); s_seq_dirty = true; }
     }
-    if (d.right) { s_sel_step = (s_sel_step + 1) % kStepCount; Serial.printf("[seq] cur -> s%02d\n", s_sel_step + 1); s_seq_dirty = true; }
-    if (d.left)  { s_sel_step = (s_sel_step + kStepCount - 1) % kStepCount; Serial.printf("[seq] cur -> s%02d\n", s_sel_step + 1); s_seq_dirty = true; }
+    // left/right: step cursor; with SHIFT held: pattern root +-1 octave
+    if (d.right) {
+      if (st.shift) seq_root_octave(+12);
+      else { s_sel_step = (s_sel_step + 1) % kStepCount; Serial.printf("[seq] cur -> s%02d\n", s_sel_step + 1); s_seq_dirty = true; }
+    }
+    if (d.left)  {
+      if (st.shift) seq_root_octave(-12);
+      else { s_sel_step = (s_sel_step + kStepCount - 1) % kStepCount; Serial.printf("[seq] cur -> s%02d\n", s_sel_step + 1); s_seq_dirty = true; }
+    }
     if (d.up)    seq_edit_offset(+1);
     if (d.down)  seq_edit_offset(-1);
     if (esc_e)   { panic(); enter_play_page(); }
@@ -695,7 +759,7 @@ static void draw_play_dynamic() {
   M5.Display.fillRect(0, 92, 240, 12, TFT_BLACK);
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
   M5.Display.setCursor(2, 94);
-  M5.Display.printf("P%d", seq_pattern() + 1);
+  M5.Display.printf("P%02d", seq_pattern() + 1);
   const int ph = seq_playhead();
   const bool run = seq_running();
   for (int i = 0; i < kStepCount; i++) {
@@ -787,9 +851,21 @@ static void draw_seq_page() {
   const char *tr = "stp";
   if (seq_running()) tr = usb ? "SYNC" : "RUN";
   else if (usb) tr = "usb";
-  M5.Display.printf("SEQ p%d %s %3.0fbpm %s",
-                    seq_pattern() + 1, seq_scale_name(seq_scale()),
+  char patfield[8];
+  if (s_pat_entry == 1)      snprintf(patfield, sizeof(patfield), "p__");
+  else if (s_pat_entry == 2) snprintf(patfield, sizeof(patfield), "p%d_", s_pat_digits);
+  else                       snprintf(patfield, sizeof(patfield), "p%02d", seq_pattern() + 1);
+  M5.Display.printf("SEQ %s %s %3.0fbpm %s",
+                    patfield, seq_scale_name(seq_scale()),
                     seq_bpm(), tr);
+  if (s_link_edit) {
+    M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
+    M5.Display.print(" ALL");
+  }
+  if (s_saved_at && millis() - s_saved_at < 2000) {
+    M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
+    M5.Display.print(" SAVED");
+  }
 
   const int ph = seq_playhead();
   M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
@@ -832,6 +908,10 @@ static void draw_seq_page() {
   M5.Display.print("y/u +-12  o scale  -/+ bpm");
   M5.Display.setCursor(0, 82);
   M5.Display.print("r rest  [/] pat  keys=root");
+  M5.Display.setCursor(0, 92);
+  M5.Display.print("a ALL-edit  sh+,/. root +-1oct");
+  M5.Display.setCursor(0, 102);
+  M5.Display.print("p+NN pat jump   w save");
 }
 
 // ------------------------------------------------------------------
@@ -893,7 +973,7 @@ static void draw_song_page() {
     M5.Display.setTextColor(sel ? TFT_WHITE : TFT_GREENYELLOW,
                             sel ? TFT_NAVY : TFT_BLACK);
     const int pat = seq_song_get_slot(i);
-    if (pat) M5.Display.printf("%d:p%d", i + 1, pat);
+    if (pat) M5.Display.printf("%d:p%02d", i + 1, pat);
     else     M5.Display.printf("%d:--", i + 1);
   }
 
@@ -1026,7 +1106,7 @@ void loop() {
     M5Cardputer.Keyboard.readerStats(isr, ev, pass, ovf);
     bool tca_ok = M5.In_I2C.scanID(0x34);   // TCA8418 keyboard controller
     bool es_ok  = M5.In_I2C.scanID(0x18);   // ES8311 codec
-    Serial.printf("[hb] t=%lu held=%d seq=%s song=%s p%d s%d underrun=%u load=%.1f%% max=%.1f%% ui_gap=%u kbd isr=%u ev=%u pass=%u ovf=%u i2c tca=%d es=%d usb=att%d run%d lock%d bpm%d clk%u sta%u stp%u err%u\n",
+    Serial.printf("[hb] t=%lu held=%d seq=%s song=%s p%02d s%d underrun=%u load=%.1f%% max=%.1f%% ui_gap=%u kbd isr=%u ev=%u pass=%u ovf=%u i2c tca=%d es=%d usb=att%d run%d lock%d bpm%d clk%u sta%u stp%u err%u\n",
                   (unsigned long)now, synth_note_stack_size(),
                   seq_running() ? "run" : "off",
                   seq_song_playing() ? (seq_song_loop() ? "loop" : "play") : "off",
@@ -1062,6 +1142,18 @@ void loop() {
   // so the USB-Serial-JTAG monitor and reflash stay available any time)
 
   phase(LP_DRAW);
+  // end of the 2 s SAVED flash: force one redraw of the affected page so
+  // the label disappears without waiting for another user event
+  if (s_saved_at && millis() - s_saved_at >= 2000) {
+    s_saved_at = 0;
+    if (s_page == PAGE_SEQ)  s_seq_dirty = true;
+    if (s_page == PAGE_SONG) s_song_dirty = true;
+  }
+  // pattern quick-jump entry ('p' + two digits) times out after 3 s
+  if (s_pat_entry && millis() - s_pat_entry_at > 3000) {
+    s_pat_entry = 0;
+    s_seq_dirty = true;
+  }
   static uint32_t last = 0;
   // faster refresh while something is playing (playhead / note / VU)
   const bool playing = seq_running() || seq_song_playing();

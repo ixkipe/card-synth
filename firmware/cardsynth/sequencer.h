@@ -4,13 +4,14 @@
 // or the per-pattern root). Step scale 1/1 .. 1/16, internal BPM clock.
 // The clock source is deliberately isolated in seq_tick(): Phase 7's
 // MIDI slave only has to re-anchor that call.
-// Persistence (10 slots -> NVS) arrives in Phase 5; patterns are RAM.
+// Persistence (50 slots -> NVS bank blob) on an explicit user save;
+// patterns are RAM otherwise.
 
 #include <stdint.h>
 
 namespace cardsynth {
 
-constexpr int kPatternCount = 10;
+constexpr int kPatternCount = 50;
 constexpr int kStepCount    = 16;
 
 void seq_init();
@@ -40,6 +41,7 @@ const char *seq_scale_name(int index);
 
 void seq_set_step_offset(int step, int osc, int8_t semitones); // -36..+36
 int8_t seq_step_offset(int step, int osc);
+void seq_set_step_offset_all(int step, int delta); // add delta to all 3 oscs
 
 void seq_toggle_mute(int step);      // rest: step makes no sound
 void seq_set_mute(int step, bool muted);

@@ -21,7 +21,7 @@ Patterns save to flash; up to four can be chained into a song.
   oscillators (−36…+36) and a rest flag; step scale 1/1 … 1/16 (default 1/16)
 - **FX** — octaver (+1 octave, a copy of **each** of the 3 oscillators) and
   bitcrusher (bit depth 2–16 + sample-hold 1–64 samples)
-- **10 pattern slots** in flash (NVS) + patch/FX/song settings
+- **50 pattern slots** in flash (NVS) + patch/FX/song settings
 - **Song mode** — chain up to 4 patterns, optional loop
 - **USB-MIDI sync (IN)** — plug a Roland T-8/S-1 into the USB-C port and the
   sequencer follows its clock: MIDI clock drives the tempo, START/STOP
@@ -89,15 +89,17 @@ A 2×8 grid shows the pitch offsets of the **selected oscillator** at the
 | Key | Action |
 |---|---|
 | <kbd>SPACE</kbd> / <kbd>ENTER</kbd> | run / stop (starts at step 1) |
-| <kbd>,</kbd> / <kbd>/</kbd> | move the step cursor |
+| <kbd>,</kbd> / <kbd>/</kbd> | move the step cursor (with shift: root ±1 octave) |
 | <kbd>;</kbd> / <kbd>.</kbd> | step offset −1 / +1 semitone |
 | <kbd>y</kbd> / <kbd>u</kbd> | step offset −12 / +12 |
+| <kbd>a</kbd> | toggle **ALL** edit — the same delta applies to all 3 oscillators at the cursor step |
 | <kbd>r</kbd> | toggle **rest** at the cursor step (shown `---`) |
 | <kbd>1</kbd>–<kbd>3</kbd> | select oscillator (whose row is shown/edited) |
 | <kbd>o</kbd> | step scale 1/1 … 1/16 (default 1/16) |
 | <kbd>-</kbd> / <kbd>=</kbd> | tempo −/+ 1 BPM (with shift: ±10), 20–300 |
-| <kbd>[</kbd> / <kbd>]</kbd> | select pattern 1–10 |
-| <kbd>w</kbd> | save everything to flash |
+| <kbd>[</kbd> / <kbd>]</kbd> | select pattern 1–50 |
+| <kbd>p</kbd> + two digits | jump straight to a pattern (`p 1 2` → pattern 12; 3 s timeout) |
+| <kbd>w</kbd> | save everything to flash (header flashes **SAVED**) |
 | piano keys | set the pattern **root** (used when no key is held) |
 
 Playing while stopped: nothing sounds until you run the pattern or hold a
@@ -186,10 +188,12 @@ is unit-tested on the PC (`tools\test-usbmidi.ps1`).
 
 ## Saving
 
-<kbd>w</kbd> (SEQ or SONG page) writes **all 10 patterns** (offsets, rests,
+<kbd>w</kbd> (SEQ or SONG page) writes **all 50 patterns** (offsets, rests,
 roots) plus tempo, scale, oscillator types/offsets, glide, FX settings and
-the song chain to flash. The header flashes **SAVED**. Saving is manual to
-spare the flash; everything loads automatically at boot.
+the song chain to flash — as one bank blob. The header flashes **SAVED**.
+Saving is manual to spare the flash; everything loads automatically at boot.
+(Saves from the 10-pattern era load once from their per-pattern blobs and
+convert on the next save.)
 
 ---
 
