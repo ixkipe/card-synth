@@ -120,6 +120,10 @@ bool usb_midi_start();
 // 'q' enters MIDI host, a hardware reset returns to serial.
 void usb_midi_go();
 
+// true once usb_midi_go() was called (the reader task then owns the PHY
+// as soon as it installs; the device-side gadget must refuse to start)
+bool usb_midi_host_armed();
+
 bool usb_midi_attached();       // MIDI device claimed and being drained
 bool usb_midi_master_running(); // master transport running
 bool usb_midi_locked();         // tempo measured from the clock stream
@@ -130,6 +134,35 @@ uint16_t usb_midi_pid();
 // Event queue (reader task -> render task). Drops timing clocks when the
 // queue nears full, never transport events.
 bool usb_midi_next_event(MidiEvType *type);
+
+// Feed raw MIDI bytes from an alternate source (the USB-MIDI device
+// gadget's OUT endpoint); timestamps on the esp_timer clock and routes
+// into the same parser + event queue as the host reader.
+void usb_midi_feed_bytes(const uint8_t *data, int len);
+
+// Device-role (gadget) state: a host has configured our MIDI interface.
+// usb_midi_attached() is the OR of host-attached and gadget-mounted, so
+// the sequencer's detach fallback works for both roles.
+void usb_midi_set_gadget_mounted(bool mounted);
+bool usb_midi_gadget_mounted();
+
+// ------------------------------------------------------------------
+// MIDI master (out) mode: while on, the sequencer is the tempo/transport
+// source and packets go OUT over the armed USB role (host: bulk writes to
+// the slave device's OUT endpoint; device: the gadget's IN endpoint).
+// Incoming transport is ignored by the sequencer while master mode is on.
+// ------------------------------------------------------------------
+void usb_midi_set_master(bool on);
+bool usb_midi_master_on();
+
+// Transport event senders (master mode). Each builds the 4-byte USB-MIDI
+// event packet (cable 0) and routes it to the armed sink: host role ->
+// bulk writes to the slave device's OUT endpoint (queued for the reader
+// task), device role -> the gadget's IN endpoint. Non-blocking; clocks
+// are dropped when the sink is full or absent.
+void usb_midi_master_transport_start();   // 0xFA
+void usb_midi_master_transport_stop();    // 0xFC
+void usb_midi_master_clock();             // 0xF8
 
 // Take the pending song position (MIDI 16ths) and clear it. -1 = none.
 int usb_midi_take_spp();

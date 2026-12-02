@@ -16,6 +16,8 @@ namespace cardsynth {
 // ------------------------------------------------------------------
 // state
 // ------------------------------------------------------------------
+static void master_clk_task(void *);   // emitter task (defined below)
+
 struct Pattern {
   int8_t   offsets[kStepCount][kOscCount];  // per-step, per-osc semitones
   uint16_t mute;                            // bit per step: rest (no sound)
@@ -81,6 +83,10 @@ void seq_init() {
   s_ext = false;
   s_first_clock = false;
   s_clk = 0;
+  if (xTaskCreatePinnedToCore(master_clk_task, "midi-clk", 3072, nullptr,
+                              /*prio*/ 4, nullptr, /*core*/ 0) != pdPASS) {
+    Serial.println("[seq] midi-clk task FAILED");
+  }
 }
 
 // ------------------------------------------------------------------
@@ -165,12 +171,24 @@ static void ext_fire_step() {
 
 // consume the transport event queue (runs on the render task from seq_tick)
 static void midi_pump() {
+  const bool master = usb_midi_master_on();
   MidiEvType ev;
   while (usb_midi_next_event(&ev)) {
+    // master mode: the sequencer is the transport source — drain the
+    // queue but ignore every incoming event (mutual exclusion)
+    if (master) continue;
     switch (ev) {
-      case MIDI_EV_START:
-        ext_transport_start(0, -1);
+      case MIDI_EV_START: {
+        // master START: the song chain wins when it has content (plays
+        // from the first filled slot), else the currently selected pattern
+        int n = 0;
+        while (n < kSongSlots && s_song[n] == 0) n++;
+        portENTER_CRITICAL(&s_seq_mux);
+        s_song_mode = (n < kSongSlots);
+        portEXIT_CRITICAL(&s_seq_mux);
+        ext_transport_start(0, n < kSongSlots ? n : -1);
         break;
+      }
       case MIDI_EV_STOP:
         if (s_ext) ext_transport_stop();
         break;
@@ -209,8 +227,53 @@ static void midi_pump() {
     }
   }
   // auto fallback: master detached -> back to the internal clock
-  if (s_ext && !usb_midi_attached()) ext_transport_stop();
+  if (!master && s_ext && !usb_midi_attached()) ext_transport_stop();
 }
+
+// ------------------------------------------------------------------
+// MIDI master (out): a dedicated emitter task derives 24 clocks/quarter
+// (plus START/STOP) from the internal transport and pushes them to the
+// armed USB sink (usb_midi). 1 ms scheduling granularity is inside the
+// slave's smoothed tempo-lock tolerance.
+// ------------------------------------------------------------------
+static void master_clk_task(void *) {
+  bool prev = false;
+  uint64_t next_clk = 0;   // esp_timer us of the next F8
+  for (;;) {
+    const bool on = usb_midi_master_on();
+    // internal transport only: the slave path (s_ext) is frozen while
+    // master mode is on, but keep the guard for role mid-flight changes
+    const bool run = on && s_running && !s_ext;
+    const uint64_t now = (uint64_t)esp_timer_get_time();
+
+    if (run && !prev) {
+      // START + an immediate first clock: both slave flavours fire their
+      // first step ON the first clock after START
+      usb_midi_master_transport_start();
+      usb_midi_master_clock();
+      next_clk = now + 60000000.0 / (double)seq_internal_bpm() / 24.0;
+    } else if (!run && prev) {
+      usb_midi_master_transport_stop();
+    }
+    prev = run;
+
+    if (run) {
+      const double interval = 60000000.0 / (double)seq_internal_bpm() / 24.0;
+      int guard = 0;
+      while ((int64_t)(now - next_clk) >= 0 && guard++ < 8) {
+        usb_midi_master_clock();
+        next_clk += interval;
+      }
+      // tempo change or stall: re-anchor instead of bursting
+      if ((int64_t)(now - next_clk) > (int64_t)(interval * 2.0))
+        next_clk = now + interval;
+    }
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+}
+
+bool seq_master_transport_running() { return s_running && !s_ext; }
+float seq_internal_bpm() { return s_bpm; }
 
 static void fire_step(int step) {
   const Pattern &p = s_patterns[s_pattern];
@@ -324,6 +387,12 @@ void seq_user_run(bool run) {
     else seq_run(false);
     return;
   }
+  // master mode: SPACE starts the internal transport — the emitter task
+  // broadcasts it (START + clocks) to the slave
+  if (usb_midi_master_on()) {
+    seq_run(true);
+    return;
+  }
   if (usb_midi_attached()) {
     if (s_ext) return;             // already slaving to the master
     ext_transport_start(0, -1);    // join: first step on the next clock
@@ -339,6 +408,9 @@ bool seq_user_song_run(bool run) {
       return true;
     }
     return seq_song_run(false);
+  }
+  if (usb_midi_master_on()) {
+    return seq_song_run(true);     // master: the song runs on our clock
   }
   if (usb_midi_attached()) {
     if (s_ext) return true;

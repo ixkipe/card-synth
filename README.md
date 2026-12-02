@@ -1,10 +1,14 @@
 # CardSynth
 
+**Version 1.0**
+
 A monophonic synthesizer with a built-in 16-step sequencer for the
 [M5Stack Cardputer ADV](https://shop.m5stack.com/). One key press gives you
 a three-oscillator chord; the sequencer walks per-oscillator pitch offsets
 on top of the played note; an octaver and a bitcrusher finish the signal.
-Patterns save to flash; up to 32 can be chained into a song.
+Patterns save to flash; up to 32 can be chained into a song. USB-MIDI in
+both directions: slave to a master (RG-808, DAW), or master the groove
+yourself.
 
 > Spec: see `spec.md` · Development status: `PLAN.md` ·
 > Library patches: `PATCHES.md`
@@ -23,9 +27,9 @@ Patterns save to flash; up to 32 can be chained into a song.
   bitcrusher (bit depth 2–16 + sample-hold 1–64 samples)
 - **50 pattern slots** in flash (NVS) + patch/FX/song settings
 - **Song mode** — chain up to 32 patterns, optional loop
-- **USB-MIDI sync (IN)** — plug a Roland T-8/S-1 into the USB-C port and the
-  sequencer follows its clock: MIDI clock drives the tempo, START/STOP
-  drive the transport; your own tempo returns when the device disconnects
+- **USB-MIDI, both directions** — slave mode: a USB-MIDI master (RG-808,
+  DAW) drives tempo and transport; master mode (`q`): CardSynth's own
+  clock and transport drive a connected slave
 
 ---
 
@@ -195,43 +199,72 @@ the USB-MIDI host mode).
 
 ---
 
-## USB-MIDI sync (Roland T-8 / S-1)
+## USB-MIDI (master and slave)
 
-The Cardputer's USB-C port acts as a **USB host** (MIDI IN only — no MIDI
-OUT, no THRU). A connected USB-MIDI master takes over tempo and transport:
+The Cardputer's USB-C port speaks USB-MIDI in both directions. Boot default
+is the USB-Serial-JTAG serial port (monitor + reflash); the two MIDI roles
+are one-way arms — a hardware reset always returns to serial.
+
+### Slave mode (`i`) — follow a master
+
+`i` turns the Cardputer into a class-compliant **USB-MIDI device** ("CardSynth"
+on the host). A USB-MIDI master takes over tempo and transport. Verified on
+hardware with the **RG-808** (Anbernic RG35XX SP, which supplies VBUS over
+the cable) and testable from any PC/DAW; the Roland T-8/S-1 also works as
+master (see the power note below).
 
 | Master sends | CardSynth does |
 |---|---|
 | MIDI clock (24/quarter) | the sequencer steps on the master's clock; one step = 6 clocks per 16th at scale 1/16 (scaled for other step scales) |
-| START | the pattern (or the armed song chain) plays from step 1 |
+| START | **the song chain plays if it has content** (from its first filled slot), else the currently selected pattern — auto-selected on every START |
 | STOP | playback stops; notes are released |
 | SPP + CONTINUE | playback resumes at that song position |
 
 - **Tempo display**: while a master is connected, the SEQ header shows its
-  measured tempo (the header transport chip reads `SYNC` / `usb`); your own
-  tempo setting is untouched underneath and comes back on disconnect.
+  measured tempo (the transport chip reads `SYNC`); your own tempo setting
+  is untouched underneath and comes back on disconnect.
 - **Join**: <kbd>SPACE</kbd> on the SEQ (or SONG) page while the master runs
   joins it on the next step boundary; while the master is stopped it arms —
   playback starts on the master's next START.
 - **Fallback**: unplug the master (or it dies) → the internal clock takes
   over automatically.
-The master needs **its own power** (batteries): the ESP32-S3 cannot supply
-VBUS to the port.
-- **Role switch**: USB **serial** mode is the boot default — the
-  USB-Serial-JTAG monitor and reflashing stay available any time. Press
-  <kbd>q</kbd> to enter USB-MIDI host mode (the port then belongs to the
-  host stack; a hardware reset returns to serial mode).
-- **Boot**: with the host armed, plug the Roland in any time — the reader
-  claims it within a fraction of a second of enumeration (a master whose
-  IN pipe nobody drains gives up sending, confirmed on the T-8).
+
+### Master mode (`q`) — drive a slave
+
+`q` toggles master mode: the sequencer's **internal tempo and transport**
+drive the wire (24 clocks/quarter, phase-anchored at transport start;
+START + an immediate first clock on play, STOP on stop). If no USB role is
+armed, `q` also arms the device role, so one key is the whole flow for the
+RG-808: set the RG-808's **MIDI OUT to OFF** (its proven slave mode),
+connect USB-C↔USB-C, press `q`, then SPACE — the RG-808 follows CardSynth's
+tempo and transport. The SEQ header shows `MST` while master mode is on.
+
+- **Mutual exclusion**: while master mode is on, incoming transport is
+  ignored — a master-mode RG-808 on the other end can't fight the
+  CardSynth for the transport. Toggling master off returns to slave mode
+  (a running groove keeps playing locally).
+- Piano keys, octave shifts, edits and pattern switches work as usual;
+  the master stream continues undisturbed (the slave follows the clock,
+  not the pattern edits).
+
+### Power note (Roland as master)
+
+The ESP32-S3 cannot supply VBUS to the port. The RG-808's OTG port powers
+the CardSynth over the cable; a Roland T-8/S-1 as master must run on its
+own batteries. (A powered USB hub with a Y-cable, or a VBUS-injection
+adapter, also unlocks the Roland path — the reader claims devices the
+moment they enumerate.)
 
 Implementation notes: raw IDF `usb_host` client (not TinyUSB's `tuh_midi` —
-it only claims class 0x01 interfaces, while the Roland T-8/S-1 present MIDI
+it only claims class 0x01 interfaces, while Roland devices present MIDI
 streaming as vendor class 0xFF/subclass 0x03); bulk IN preferred over
 interrupt (T-8 alt 0 vs alt 1); USB-MIDI event packets expanded and fed to
 a byte parser (running status/sysex-safe); tempo measured with a smoothed
-clock-interval lock. Ported from the proven RG-808 reader; the pure logic
-is unit-tested on the PC (`tools\test-usbmidi.ps1`).
+clock-interval lock; master emission scheduled on the internal transport
+with 1 ms granularity. Ported from the proven RG-808 reader; the pure logic
+is unit-tested on the PC (`tools\test-usbmidi.ps1`), and `test\midisend.cs`
+/ `midirecv.cs` (PC, .NET 4 csc) simulate a master or a slave over winmm
+for regression checks without hardware.
 
 ---
 

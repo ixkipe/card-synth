@@ -30,6 +30,11 @@ bool seq_running();
 void seq_user_run(bool run);         // SEQ page
 bool seq_user_song_run(bool run);    // SONG page (false = nothing chained)
 
+// MIDI master (out) support for the emitter task: transport state and
+// the user's own tempo (never the borrowed incoming-master bpm)
+bool  seq_master_transport_running();   // internal transport active
+float seq_internal_bpm();
+
 void seq_set_bpm(float bpm);         // clamped 20..300
 float seq_bpm();
 

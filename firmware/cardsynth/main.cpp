@@ -13,8 +13,12 @@
 //   (the ADV's fn+arrow arrows do the same thing)
 //   o         PLAY/PATCH: cycle type of the selected oscillator
 //             SEQ: cycle step scale 1/1 .. 1/16
-//   q         enter USB-MIDI host mode (USB serial is the boot default;
-//             a hardware reset returns to serial mode)
+//   q         toggle MIDI master (out): the sequencer's internal
+//             tempo/transport drives the wire (auto-arms the device
+//             role when nothing is armed; reset = serial mode)
+//   i         enter USB-MIDI device mode: the Cardputer is a MIDI gadget
+//             a master (RG-808 on the Anbernic / DAW) drives (reset =
+//             serial mode)
 //   t         cycle glide: 0 / 20 / 50 / 100 / 200 ms (PLAY/PATCH)
 //   TAB       cycle page: PLAY -> SEQ -> PATCH -> PLAY
 //   SPACE     PLAY: master mute / SEQ: run-stop
@@ -72,6 +76,7 @@
 #include "synth_engine.h"
 #include "sequencer.h"
 #include "usb_midi.h"
+#include "midi_gadget.h"
 #include "sd_card.h"
 #include "sd_files.h"
 #include "usb_msc.h"
@@ -122,15 +127,23 @@ static bool   s_held[kKeyMapCount] = {};    // physical piano key held
 static uint8_t s_held_note[kKeyMapCount] = {}; // note triggered by that key
 
 // ------------------------------------------------------------------
-// USB role: USB serial mode is the boot default (USB-Serial-JTAG monitor
-// and reflash available any time). 'q' enters USB-MIDI host mode
-// immediately (the port then belongs to the host stack until the next
-// hardware reset — the runtime host->serial direction is the one
-// transition that wedges the DWC2/USJ pair, so the reset is the way back).
+// USB roles (all arms are one-way; a hardware reset returns to serial):
+//   boot default: USB-Serial-JTAG serial (monitor + reflash)
+//   q: MIDI master (out) — the sequencer's internal tempo/transport
+//      drives the wire; auto-arms the device (gadget) role when nothing
+//      is armed (the RG-808-as-slave topology). Incoming transport is
+//      ignored while master mode is on (mutual exclusion).
+//   i: USB-MIDI **device** — the Cardputer is a class-compliant MIDI
+//      gadget; a master (the RG-808 on the Anbernic — it supplies VBUS —
+//      or any DAW) drives the sequencer.
+//   u (SD page): MSC drive mode — the card mounts on the PC (Phase 15)
+// The MIDI gadget interface is registered at static init, so whichever
+// arm calls USB.begin() first gets it in the descriptor.
 // ------------------------------------------------------------------
 enum UsbRole : uint8_t { USB_SERIAL = 0, USB_HOST = 1 };
 static uint8_t s_usb_role = USB_SERIAL;
 static bool s_usb_armed = false;         // usb_midi_go() already called
+static bool s_usb_gadget = false;        // MIDI device mode ('i') armed
 
 // pages: PLAY / SEQ / PATCH / FX / SONG / SD
 // (the USB-MIDI diagnostics page was dropped for 0.1: the sync state
@@ -251,12 +264,15 @@ void setup() {
                       (unsigned long long)sd_size_mb());
   }
   bool usb_ok = usb_midi_start();
-  M5.Display.printf("usb-midi: %s\n", usb_ok ? "reader ready (q = MIDI host)" : "FAILED");
+  M5.Display.printf("usb-midi: %s\n", usb_ok ? "reader ready" : "FAILED");
+  M5.Display.printf("gadget: %s\n",
+                    midi_gadget_ready() ? "ready"
+                                        : "n/a (no tinyusb midi class)");
   if (usb_ok) {
     M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
-    M5.Display.println("q enters USB-MIDI host mode");
-    M5.Display.println("(plug Roland T-8/S-1 via USB-C,");
-    M5.Display.println("it needs its own power).");
+    M5.Display.println("q = MIDI master (RG-808 slave)");
+    M5.Display.println("i = MIDI device (RG-808 master)");
+    M5.Display.println("Arms are one-way; reset = serial.");
     M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   }
   // post-mortem of the last armed session (written to NVS on attach /
@@ -417,22 +433,63 @@ static void panic() {
 }
 
 // ------------------------------------------------------------------
-// USB role ('q'): see the comment block above UsbRole.
-static void usb_role_toggle() {
-  if (!s_usb_armed) {
-    s_usb_role = USB_HOST;
-    s_usb_armed = true;
-    usb_midi_go();
-    Serial.println("[usb] host stack armed (q)");
-    M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
-    M5.Display.printf("\n[usb] MIDI host armed (reset = serial)");
+// 'q': MIDI master (out) toggle — see the comment block above. Toggling
+// off returns the sequencer to slave mode (a running groove keeps
+// playing on the internal clock; a final STOP goes to the slave).
+static void usb_master_toggle() {
+  if (usb_midi_master_on()) {
+    usb_midi_set_master(false);
+    Serial.println("[usb] master off (slave mode)");
+    M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    M5.Display.printf("\n[usb] master off (slave mode)");
     M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
     return;
   }
-  // already in host mode: a hardware reset is the way back
-  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  M5.Display.printf("\n[usb] reset to return to serial mode");
+  // master needs a USB role; auto-arm the device (gadget) role — the
+  // RG-808-as-slave topology (the Roland host path is dormant: its
+  // enumeration is blocked on VBUS hardware)
+  if (!s_usb_gadget && !s_usb_armed) {
+    if (midi_gadget_start()) {
+      s_usb_gadget = true;
+    } else {
+      M5.Display.setTextColor(TFT_RED, TFT_BLACK);
+      M5.Display.printf("\n[usb] gadget FAILED - master off");
+      M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+      return;
+    }
+  }
+  usb_midi_set_master(true);
+  Serial.println("[usb] MIDI master on (q)");
+  M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
+  M5.Display.printf("\n[usb] MIDI MASTER on (reset = serial)");
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+}
+
+// 'i': arm the USB-MIDI device (gadget) role — RG-808 / DAW master sync
+static void usb_gadget_toggle() {
+  if (s_usb_gadget) {
+    M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    M5.Display.printf("\n[usb] gadget armed (reset = serial)");
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+    return;
+  }
+  if (s_usb_armed) {
+    Serial.println("[gadget] refuse: MIDI host armed (reset first)");
+    M5.Display.setTextColor(TFT_RED, TFT_BLACK);
+    M5.Display.printf("\n[usb] host armed - reset first");
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+    return;
+  }
+  if (midi_gadget_start()) {
+    s_usb_gadget = true;
+    M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
+    M5.Display.printf("\n[usb] MIDI device armed (reset = serial)");
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  } else {
+    M5.Display.setTextColor(TFT_RED, TFT_BLACK);
+    M5.Display.printf("\n[usb] gadget FAILED (no tinyusb midi?)");
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  }
 }
 
 // ------------------------------------------------------------------
@@ -663,9 +720,11 @@ static void handle_keys() {
 
   if (tab_e) cycle_page();
 
-  // USB role toggle works on every page ('q' is unused elsewhere)
-  for (int i = 0; i < fresh_n; i++)
-    if (fresh[i] == 'q') usb_role_toggle();
+  // USB role keys work on every page ('q'/'i' are unused elsewhere)
+  for (int i = 0; i < fresh_n; i++) {
+    if (fresh[i] == 'q') usb_master_toggle();
+    if (fresh[i] == 'i') usb_gadget_toggle();
+  }
 
   if (s_page == PAGE_SEQ) {
     // ---- SEQ page ----
@@ -754,8 +813,8 @@ static void handle_keys() {
       if (c == 'w') sd_save_item(s_sel_sd);
       if (c == 'u') {
         // USB drive mode: hand the whole card to the PC (reset to exit)
-        if (s_usb_armed) {
-          Serial.println("[msc] refuse: MIDI host armed (reset first)");
+        if (s_usb_armed || s_usb_gadget) {
+          Serial.println("[msc] refuse: MIDI role armed (reset first)");
           sd_flash("FAILED");
         } else if (usb_msc_start()) {
           s_usb_drive = true;
@@ -912,8 +971,12 @@ static void draw_play_dynamic() {
     // host mode armed ('q'): attach state lives on the SEQ page header
     M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
     M5.Display.print(usb_midi_attached() ? "MIDI" : "midi");
+  } else if (s_usb_gadget) {
+    // device mode armed ('i'): bright once a master configures us
+    M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
+    M5.Display.print(usb_midi_gadget_mounted() ? "MIDI" : "midi");
   } else {
-    // serial mode (boot default; 'q' enters MIDI host)
+    // serial mode (boot default; 'q' host / 'i' device)
     M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
     M5.Display.print("ser");
   }
@@ -1008,11 +1071,13 @@ static void draw_seq_page() {
 
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
   M5.Display.setCursor(0, 0);
-  // while a USB-MIDI master is attached, the displayed tempo is its
-  // measured one and the transport chip shows the sync state
+  // while master mode is on, the SEQ header shows MST: the sequencer is
+  // the tempo/transport source (the slave follows us)
+  const bool master = usb_midi_master_on();
   const bool usb = usb_midi_attached();
   const char *tr = "stp";
-  if (seq_running()) tr = usb ? "SYNC" : "RUN";
+  if (master) tr = "MST";
+  else if (seq_running()) tr = usb ? "SYNC" : "RUN";
   else if (usb) tr = "usb";
   char patfield[8];
   if (s_pat_entry == 1)      snprintf(patfield, sizeof(patfield), "p__");
@@ -1390,8 +1455,10 @@ void loop() {
   phase(LP_KEYS);
   handle_keys();
 
-  // 'q' arms the USB-MIDI host stack (serial mode is the boot default,
-  // so the USB-Serial-JTAG monitor and reflash stay available any time)
+  // 'q'/'i' arm the USB-MIDI host/device roles (serial mode is the boot
+  // default, so the USB-Serial-JTAG monitor and reflash stay available
+  // any time); the gadget tracks its host's configure/unconfigure here
+  midi_gadget_poll();
 
   phase(LP_DRAW);
   // end of the 2 s SAVED flash: force one redraw of the affected page so

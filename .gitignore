@@ -26,3 +26,6 @@ Thumbs.db
 # Editor
 *.swp
 *~
+
+# test binaries (sources are committed; build with csc, see test/*.cs)
+test/*.exe

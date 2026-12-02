@@ -13,6 +13,8 @@
 #include "esp_intr_alloc.h"
 #include "usb/usb_host.h"
 
+#include <USBMIDI.h>   // tud_midi_* device API for the master (out) sink
+
 #include <Preferences.h>
 #endif
 
@@ -249,11 +251,15 @@ static QueueHandle_t s_evq = nullptr;
 static usb_host_client_handle_t s_client = nullptr;
 static usb_device_handle_t s_dev = nullptr;
 static usb_transfer_t *s_xfer = nullptr;
+static usb_transfer_t *s_out_xfer = nullptr;   // master-mode OUT writes
+static uint8_t s_ep_out = 0;                   // slave's OUT endpoint
 
 static volatile bool s_go = false;
 static volatile uint8_t s_new_addr = 0;   // address waiting to be attached
 static volatile bool s_dev_gone = false;
 static std::atomic<bool> s_attached{false};
+static std::atomic<bool> s_gadget_mounted{false};
+static std::atomic<bool> s_master{false};   // MIDI master (out) mode
 static std::atomic<uint16_t> s_vid{0}, s_pid{0};
 static std::atomic<uint32_t> s_xfer_errors{0};
 static std::atomic<int> s_install_err{0};   // esp_err_t, 0 = none
@@ -268,6 +274,71 @@ static uint8_t s_ep = 0;
 static int s_mp = 0;
 
 static void diag_snapshot();   // defined below; push_ev persists on transport
+
+// ------------------------------------------------------------------
+// master (out) sink plumbing. The emitter task (sequencer side) pushes
+// 4-byte packets; the host sink drains them in the reader task (the same
+// task that owns the client) and submits bulk OUT transfers; the device
+// sink writes straight into the gadget's IN endpoint fifo.
+// ------------------------------------------------------------------
+constexpr int kMasterRing = 16;              // power of two
+static uint8_t s_ring[kMasterRing][4];
+static std::atomic<uint32_t> s_ring_w{0};    // emitter task
+static std::atomic<uint32_t> s_ring_r{0};    // reader task
+static std::atomic<bool> s_out_busy{false};  // an OUT transfer is in flight
+
+// packet builder: (cable 0 << 4) | CIN, payload, zero-fill
+static void master_pkt(uint8_t cin, uint8_t b1, uint8_t b2, uint8_t b3,
+                       uint8_t out[4]) {
+  out[0] = (uint8_t)(0x00 << 4 | (cin & 0x0F));
+  out[1] = b1;
+  out[2] = b2;
+  out[3] = b3;
+}
+
+void usb_midi_set_master(bool on) {
+  s_master.store(on, std::memory_order_relaxed);
+}
+
+bool usb_midi_master_on() { return s_master.load(std::memory_order_relaxed); }
+
+// route one packet to the current sink; drops when the sink is full
+static void master_send(const uint8_t pkt[4]) {
+  if (s_attached.load(std::memory_order_relaxed)) {
+    // host sink (Roland-as-slave path): queue for the reader task
+    const uint32_t w = s_ring_w.load(std::memory_order_relaxed);
+    if (w - s_ring_r.load(std::memory_order_acquire) >= (uint32_t)kMasterRing)
+      return;
+    memcpy(s_ring[w & (kMasterRing - 1)], pkt, 4);
+    s_ring_w.store(w + 1, std::memory_order_release);
+    return;
+  }
+#if CONFIG_TINYUSB_MIDI_ENABLED
+  if (s_gadget_mounted.load(std::memory_order_relaxed)) {
+    // device sink: straight into the gadget's IN endpoint fifo
+    tud_midi_packet_write(pkt);
+  }
+#endif
+}
+
+void usb_midi_master_transport_start() {
+  uint8_t p[4];
+  master_pkt(0x0F, 0xFA, 0, 0, p);
+  master_send(p);
+}
+
+void usb_midi_master_transport_stop() {
+  uint8_t p[4];
+  master_pkt(0x0F, 0xFC, 0, 0, p);
+  master_send(p);
+}
+
+void usb_midi_master_clock() {
+  uint8_t p[4];
+  master_pkt(0x0F, 0xF8, 0, 0, p);
+  master_send(p);
+}
+
 
 static void push_ev(uint8_t type) {
   if (!s_evq) return;
@@ -340,6 +411,13 @@ static void client_event_cb(const usb_host_client_event_msg_t *msg, void *arg) {
   }
 }
 
+// master-out transfer completion: nothing to re-arm (each batch is a
+// one-shot write); count failures for the diagnostics
+static void out_done(usb_transfer_t *xfer) {
+  s_out_busy = false;
+  if (xfer->status != USB_TRANSFER_STATUS_COMPLETED) s_xfer_errors++;
+}
+
 // transfer completion: runs in this task's usb_host_client_handle_events()
 static void rx_done(usb_transfer_t *xfer) {
   if (xfer->status == USB_TRANSFER_STATUS_COMPLETED && xfer->actual_num_bytes > 0) {
@@ -357,9 +435,10 @@ static void rx_done(usb_transfer_t *xfer) {
 }
 
 // Walk the cached config descriptor and fill portable iface records.
-// Returns the picked interface index or -1; ifnum/alt/ep/maxpkt come back.
+// Returns the picked interface index or -1; ifnum/alt/ep(IN)/maxpkt and
+// the interface's OUT endpoint (0 = none) come back.
 static int scan_midi_iface(const usb_config_desc_t *cfg, uint8_t *ifnum_out,
-                           int *alt, int *ep, int *maxpkt) {
+                           int *alt, int *ep, int *maxpkt, int *ep_out) {
   UsbMidiIface ifs[16];
   int n = 0;
   UsbMidiIface *cur = nullptr;
@@ -393,12 +472,24 @@ static int scan_midi_iface(const usb_config_desc_t *cfg, uint8_t *ifnum_out,
   }
 
   const int pick = usbmidi_pick(ifs, n, alt, ep, maxpkt);
-  if (pick >= 0) *ifnum_out = ifs[pick].num;
+  if (pick >= 0) {
+    *ifnum_out = ifs[pick].num;
+    *ep_out = 0;
+    for (int k = 0; k < ifs[pick].nep && k < kUsbMidiMaxEp; k++) {
+      // the same interface's OUT endpoint (host->device writes)
+      if (!(ifs[pick].eps[k].addr & 0x80) && ifs[pick].eps[k].maxpkt) {
+        *ep_out = ifs[pick].eps[k].addr;
+        break;
+      }
+    }
+  }
   return pick;
 }
 
 static void detach_cleanup() {
   s_attached = false;
+  s_ring_w.store(s_ring_r.load(std::memory_order_relaxed),
+                 std::memory_order_relaxed);   // drop stale master packets
   if (s_dev) {
     usb_host_interface_release(s_client, s_dev, s_ifnum);  // best effort
     usb_host_device_close(s_client, s_dev);
@@ -426,8 +517,8 @@ static void try_attach(uint8_t addr) {
   }
 
   uint8_t ifnum = 0;
-  int alt = 0, ep = 0, mp = 0;
-  if (scan_midi_iface(cfg, &ifnum, &alt, &ep, &mp) < 0) {
+  int alt = 0, ep = 0, mp = 0, ep_out = 0;
+  if (scan_midi_iface(cfg, &ifnum, &alt, &ep, &mp, &ep_out) < 0) {
     s_scan = 1;   // enumerated, but no MIDI streaming interface
     usb_host_device_close(s_client, dev);
     return;
@@ -449,6 +540,15 @@ static void try_attach(uint8_t addr) {
     }
     s_xfer->callback = rx_done;
   }
+  if (!s_out_xfer) {
+    if (usb_host_transfer_alloc(512, 0, &s_out_xfer) != ESP_OK) {
+      s_claim_fail++;
+      usb_host_interface_release(s_client, dev, ifnum);
+      usb_host_device_close(s_client, dev);
+      return;
+    }
+    s_out_xfer->callback = out_done;
+  }
   // receive buffer: multiple of the endpoint's packet size, >= maxpacket
   const int rmax = (mp < 512) ? 512 : mp;
   s_xfer->device_handle = dev;
@@ -466,6 +566,7 @@ static void try_attach(uint8_t addr) {
   s_alt = (uint8_t)alt;
   s_ep = (uint8_t)ep;
   s_mp = mp;
+  s_ep_out = (uint8_t)ep_out;
   s_dev = dev;
   s_dev_gone = false;
   s_attached = true;
@@ -504,7 +605,29 @@ static void reader_task(void *) {
     usb_host_client_handle_events(s_client, pdMS_TO_TICKS(20));
 
     if (s_attached.load(std::memory_order_relaxed)) {
-      if (s_dev_gone) detach_cleanup();  // unplug: rescan
+      if (s_dev_gone) {
+        detach_cleanup();  // unplug: rescan
+      } else if (s_out_xfer && s_ep_out &&
+                 !s_out_busy.load(std::memory_order_relaxed)) {
+        // master-out: drain the packet ring into one bulk OUT transfer
+        uint32_t r = s_ring_r.load(std::memory_order_relaxed);
+        const uint32_t w = s_ring_w.load(std::memory_order_acquire);
+        if (r != w) {
+          int n = 0;
+          while (r != w && n < 8) {
+            memcpy(s_out_xfer->data_buffer + n * 4,
+                   s_ring[r & (kMasterRing - 1)], 4);
+            r++;
+            n++;
+          }
+          s_ring_r.store(r, std::memory_order_release);
+          s_out_xfer->device_handle = s_dev;
+          s_out_xfer->bEndpointAddress = s_ep_out;
+          s_out_xfer->num_bytes = n * 4;
+          s_out_busy = true;
+          if (usb_host_transfer_submit(s_out_xfer) != ESP_OK) s_out_busy = false;
+        }
+      }
     } else if (s_new_addr) {
       const uint8_t a = s_new_addr;
       s_new_addr = 0;
@@ -551,7 +674,26 @@ bool usb_midi_start() {
 
 void usb_midi_go() { s_go = true; }
 
-bool usb_midi_attached() { return s_attached.load(std::memory_order_relaxed); }
+bool usb_midi_host_armed() { return s_go; }
+
+void usb_midi_feed_bytes(const uint8_t *data, int len) {
+  if (!data || len <= 0) return;
+  s_mc.feed(data, len, (double)esp_timer_get_time());
+}
+
+void usb_midi_set_gadget_mounted(bool mounted) {
+  if (s_gadget_mounted.exchange(mounted, std::memory_order_relaxed) != mounted)
+    diag_snapshot();
+}
+
+bool usb_midi_gadget_mounted() {
+  return s_gadget_mounted.load(std::memory_order_relaxed);
+}
+
+bool usb_midi_attached() {
+  return s_attached.load(std::memory_order_relaxed) ||
+         s_gadget_mounted.load(std::memory_order_relaxed);
+}
 bool usb_midi_master_running() { return s_mc.running.load(std::memory_order_relaxed); }
 bool usb_midi_locked() { return s_mc.locked.load(std::memory_order_relaxed); }
 int usb_midi_bpm_x100() { return s_mc.bpm_x100.load(std::memory_order_relaxed); }
