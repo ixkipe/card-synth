@@ -27,6 +27,8 @@
 // PATCH page:
 //   1 / 2 / 3  select oscillator
 //   up / down  offset -1 / +1 semitone (left / right: -12 / +12)
+//   f          fine mode (header shows FIN): up/down = +-10 cents,
+//              shift = +-1 cent (left/right disabled while fine)
 //   o / t      oscillator type / glide (same as on the PLAY page)
 // SEQ page:
 //   SPACE / ENTER   run-stop (starts from step 1)
@@ -48,16 +50,22 @@
 //   w               save: all 50 patterns + patch/FX config + song -> NVS
 //   e               export the song to a WAV on the card (name entry:
 //                   alphanumeric, blank = song_<GUID>.wav, ESC cancels)
+//   n               NEW PROJECT (yellow-! screen): erases all 50
+//                   patterns + song + config from FLASH, resets to
+//                   factory settings; the SD card is untouched.
+//                   ENTER = erase, ` / esc = cancel
 //   TAB / ESC       leave the page (ESC also panics)
-// SD page (file list on the card; file name = slot for pattern files):
-//   up / down       move the cursor (song, fx, p01..p50)
-//   left / right    scroll by 8 rows
-//   ENTER           load the selected file into the synth
-//   w               save the selected resource to the card
+// SD page (named file browser; patterns/*.json then songs/*.json):
+//   up / down       move the cursor (wraps across both sections)
+//   left / right    jump 8 files at a time (clamped at both ends)
+//   ENTER           load: pattern -> current pattern (settings incl.);
+//                   song bundle -> slots + chain (slot overwrite)
+//   w               save the CURRENT pattern as patterns/<name>.json
+//   s               save the CURRENT song chain as a self-contained
+//                   songs/<name>.json bundle
 //   u               USB drive mode: the card mounts on the PC
 //                   (hardware reset returns to the synth)
 //   TAB / ESC       leave the page (ESC also panics)
-//   o               cycle step scale 1/1 .. 1/16 (default 1/16)
 //   - / =           tempo -/+ 1 BPM (with shift: -/+ 10)
 //   [ / ]           select pattern 1..10 (RAM slots; NVS in Phase 5)
 //   w               save: all patterns + patch/FX config + song -> NVS
@@ -154,6 +162,7 @@ enum Page : uint8_t {
 };
 static uint8_t s_page = PAGE_PLAY;
 static int    s_sel_osc = 0;         // selected oscillator (0..2)
+static bool   s_fine_mode = false;   // PATCH: fine-mode (cents editing) on
 static int    s_sel_step = 0;        // SEQ: cursor step (0..15)
 static int    s_sel_slot = 0;        // SONG: cursor slot (0..3)
 // SEQ pattern quick-jump: 'p' then two digits (p 1 2 -> pattern 12).
@@ -168,13 +177,17 @@ static bool   s_fx_dirty = true;
 static bool   s_song_dirty = true;
 static bool   s_play_dirty = true;
 static bool   s_sd_dirty = true;
-static uint32_t s_saved_at = 0;      // "SAVED" flash on the page header
+static uint32_t s_saved_at = 0;      // flash label on the page header
+static char     s_saved_label[8] = "SAVED";   // SAVED / ERASED / FAILED
 static uint32_t s_vol_flash = 0;     // brief VOL indicator in the header
-// SD page: list index 0 = song.json, 1 = fx.json, 2..51 = pattern p01..p50
-static int    s_sel_sd = 0;
-static int    s_sd_scroll = 0;
-static int    s_sd_sizes[52];        // bytes or -1 (missing); cached on entry
-static char   s_sd_flash[8] = "";    // SAVED / LOADED / FAILED flash label
+// SD page (Phase 18): directory-enumerated list of named pattern files
+// (patterns/*.json) followed by named song bundles (songs/*.json)
+static SdFileEntry s_sd_list[64];
+static int      s_sd_n = 0;        // total entries
+static int      s_sd_pat_n = 0;    // the first s_sd_pat_n entries are patterns
+static int      s_sel_sd = 0;
+static int      s_sd_scroll = 0;
+static char     s_sd_flash[8] = "";    // SAVED / LOADED / FAILED flash label
 static uint32_t s_sd_flash_at = 0;
 static constexpr int kSdRows = 9;    // list rows on screen
 static bool   speaker_ok = false;
@@ -344,15 +357,14 @@ static void enter_song_page() {
   M5.Display.setTextScroll(false);
 }
 
-// SD list: index 0 = song.json, 1 = fx.json, 2..51 = pattern slots 1..50
-static void sd_refresh_sizes() {
-  s_sd_sizes[0] = sdf_file_size("/card-synth/song.json");
-  s_sd_sizes[1] = sdf_file_size("/card-synth/fx.json");
-  for (int i = 2; i < 52; i++) {
-    char path[48];
-    snprintf(path, sizeof(path), "/card-synth/patterns/p%02d.json", i - 1);
-    s_sd_sizes[i] = sdf_file_size(path);
-  }
+// SD list: patterns/*.json then songs/*.json, directory-enumerated
+static void sd_refresh() {
+  s_sd_pat_n = sdf_scan_dir("/card-synth/patterns", s_sd_list, 32);
+  if (s_sd_pat_n < 0) s_sd_pat_n = 0;
+  const int songs = sdf_scan_dir("/card-synth/songs", s_sd_list + s_sd_pat_n,
+                                 64 - s_sd_pat_n);
+  s_sd_n = s_sd_pat_n + (songs > 0 ? songs : 0);
+  if (s_sel_sd >= s_sd_n) s_sel_sd = s_sd_n > 0 ? s_sd_n - 1 : 0;
 }
 
 static void sd_flash(const char *label) {
@@ -361,35 +373,31 @@ static void sd_flash(const char *label) {
   s_sd_dirty = true;
 }
 
-static void sd_load_item(int idx) {
+static void sd_load_entry(int idx) {
+  if (idx < 0 || idx >= s_sd_n) return;
+  // the list shows names WITH ".json"; the importers take the base name
+  // (they sanitize + append the extension themselves)
+  char base[31];
+  snprintf(base, sizeof(base), "%s", s_sd_list[idx].name);
+  char *dot = strrchr(base, '.');
+  if (dot) *dot = 0;
   bool ok;
-  if (idx == 0)      ok = sdf_import_song();
-  else if (idx == 1) ok = sdf_import_fx();
-  else {
-    const int slot = idx - 2;
-    ok = sdf_import_pattern(slot);
-    if (ok) { seq_set_pattern(slot); s_seq_dirty = true; }  // jump to it
-  }
-  Serial.printf("[sd] load idx %d: %s\n", idx, ok ? "ok" : "FAILED");
+  if (idx < s_sd_pat_n) ok = sdf_import_pattern_named(base);
+  else                  ok = sdf_import_song_named(base);
+  // an import can change the current pattern's settings (or the song
+  // chain): re-push the current pattern and redraw the other pages
+  seq_apply_current_settings();
+  s_seq_dirty = s_song_dirty = true;
+  Serial.printf("[sd] load %s: %s\n", s_sd_list[idx].name, ok ? "ok" : "FAILED");
   sd_flash(ok ? "LOADED" : "FAILED");
-  sd_refresh_sizes();
-}
-
-static void sd_save_item(int idx) {
-  bool ok;
-  if (idx == 0)      ok = sdf_export_song();
-  else if (idx == 1) ok = sdf_export_fx();
-  else               ok = sdf_export_pattern(idx - 2);
-  Serial.printf("[sd] save idx %d: %s\n", idx, ok ? "ok" : "FAILED");
-  sd_flash(ok ? "SAVED" : "FAILED");
-  sd_refresh_sizes();
+  sd_refresh();
 }
 
 static void enter_sd_page() {
   s_page = PAGE_SD;
   s_sd_dirty = true;
   M5.Display.setTextScroll(false);
-  sd_refresh_sizes();   // one-time (~100 ms of SD stats)
+  sd_refresh();   // one-time (~100 ms of SD stats)
 }
 
 static void cycle_page() {
@@ -406,14 +414,14 @@ static void cycle_glide() {
   float cur = synth_glide_ms();
   int next = 0;
   for (int i = 0; i < 4; i++) if (cur == glides[i]) next = i + 1;
-  synth_set_glide_ms(glides[next]);
+  seq_set_glide_ms(glides[next]);        // per-pattern (Phase 19)
   if (s_page == PAGE_PLAY) s_play_dirty = false;  // dynamic line self-updates
   else s_patch_dirty = true;
 }
 
 static void cycle_osc_type() {
   int t = ((int)synth_osc_type(s_sel_osc) + 1) % 4;
-  synth_set_osc_type(s_sel_osc, (OscType)t);
+  seq_set_osc_type(s_sel_osc, (OscType)t);   // per-pattern (Phase 19)
   if (s_page == PAGE_PLAY) s_play_dirty = true;   // osc chip content
   else s_patch_dirty = true;
 }
@@ -423,6 +431,14 @@ static void edit_offset(int delta) {
   if (off > kOffsetMax) off = kOffsetMax;
   if (off < kOffsetMin) off = kOffsetMin;
   synth_set_osc_offset(s_sel_osc, (int8_t)off);   // retunes live
+  s_patch_dirty = true;
+}
+
+// fine mode (PATCH): cents on the selected oscillator, ±10 per press
+// (shift = ±1); per-pattern (Phase 19) — the setter clamps to ±50,
+// writes the current pattern and retunes live
+static void edit_fine(int delta) {
+  seq_set_fine(s_sel_osc, (int8_t)(synth_osc_fine(s_sel_osc) + delta));
   s_patch_dirty = true;
 }
 
@@ -548,6 +564,7 @@ static void seq_tempo(int delta) {
 // save everything to NVS ('w' on the SEQ and SONG pages)
 static void save_all() {
   bool ok = seq_nvs_save();
+  snprintf(s_saved_label, sizeof(s_saved_label), ok ? "SAVED" : "FAILED");
   s_saved_at = millis();
   s_seq_dirty = true;
   s_song_dirty = true;
@@ -584,10 +601,15 @@ static int  s_prev_word_n = 0;
 static bool s_prev_tab = false, s_prev_esc = false, s_prev_enter = false;
 static bool s_prev_bs = false;
 
-// WAV export name entry (modal): alphanumerics append, DEL erases,
-// ENTER submits (blank -> song_<guid>.wav), ESC cancels the export
-static bool   s_wav_naming = false;
-static char   s_wav_name[31];
+// Name entry (modal): alphanumerics append, DEL erases, ENTER submits,
+// ` / fn+esc cancels. One shared flow for all naming targets:
+// 1 = WAV song export (SONG page 'e'), 2 = SD pattern save,
+// 3 = SD song-bundle save (SD page 'w')
+static int    s_naming = 0;        // 0 off, else the target above
+static char   s_wav_name[31];      // shared name buffer
+// "new project" warning (modal, SD page 'n'): ENTER erases the flash
+// project state, ` / fn+esc cancels
+static bool   s_newproj = false;
 // USB drive mode (modal): the card is served to the PC over USB MSC;
 // a hardware reset is the only way back
 static bool   s_usb_drive = false;
@@ -660,7 +682,7 @@ static void handle_keys() {
   if (s_usb_drive) {
     return;   // the card now belongs to the PC: reset is the only exit
   }
-  if (s_wav_naming) {
+  if (s_naming) {
     // cancel = ESC key: fn+esc (st.esc) or the plain ` key (the name is
     // alphanumeric-only, so '`'/'~' can never be part of it)
     bool cancel = esc_e;
@@ -678,15 +700,28 @@ static void handle_keys() {
     }
     if (bs_e && s_wav_name[0]) s_wav_name[strlen(s_wav_name) - 1] = 0;
     if (enter_e) {
-      s_wav_naming = false;
-      if (wav_export_start(s_wav_name)) {
-        Serial.printf("[wav] exporting as %s\n", s_wav_name);
+      const int target = s_naming;
+      s_naming = 0;
+      bool ok = false;
+      if (target == 1) {
+        ok = wav_export_start(s_wav_name);
+        if (ok) Serial.printf("[wav] exporting as %s\n", s_wav_name);
+      } else if (target == 2) {
+        ok = sdf_export_pattern_named(s_wav_name);
+      } else if (target == 3) {
+        ok = sdf_export_song_named(s_wav_name);
+      }
+      if (ok) {
+        sd_flash("SAVED");
+        if (target != 1) sd_refresh();   // the new file joins the list
       } else {
         sd_flash("FAILED");   // no card / empty chain
       }
+      s_sd_dirty = true;
     }
-    if (cancel) s_wav_naming = false;   // back to the SONG page
+    if (cancel) s_naming = 0;
     s_song_dirty = true;
+    s_sd_dirty = true;
     return;
   }
   if (wav_export_active()) {
@@ -694,6 +729,26 @@ static void handle_keys() {
     for (int i = 0; i < fresh_n; i++)
       if (fresh[i] == '`' || fresh[i] == '~') abort = true;
     if (abort) wav_export_abort();
+    return;
+  }
+  if (s_newproj) {
+    bool cancel = esc_e;
+    for (int i = 0; i < fresh_n; i++)
+      if (fresh[i] == '`' || fresh[i] == '~') cancel = true;
+    if (enter_e) {
+      s_newproj = false;
+      seq_song_run(false);              // stop any playback first
+      seq_run(false);
+      panic();
+      const bool ok = seq_wipe_project();
+      Serial.printf("[song] new project: %s\n",
+                    ok ? "flash wiped" : "RAM reset only (prefs busy)");
+      snprintf(s_saved_label, sizeof(s_saved_label), ok ? "ERASED" : "FAILED");
+      s_saved_at = millis();
+      s_seq_dirty = s_song_dirty = s_patch_dirty = s_fx_dirty = true;
+    }
+    if (cancel) s_newproj = false;
+    s_song_dirty = true;
     return;
   }
 
@@ -795,8 +850,12 @@ static void handle_keys() {
       if (c == 'w') save_all();
       if (c == 'e') {
         // open the export name entry (blank -> song_<guid>.wav)
-        s_wav_naming = true;
+        s_naming = 1;
         s_wav_name[0] = 0;
+      }
+      if (c == 'n') {
+        // new project: opens the yellow-! confirmation screen
+        s_newproj = true;
       }
       if (c == ' ') { seq_user_song_run(!seq_song_playing()); s_song_dirty = true; }
     }
@@ -807,10 +866,19 @@ static void handle_keys() {
     if (d.down)  { seq_song_set_slot(s_sel_slot, (seq_song_get_slot(s_sel_slot) + kPatternCount) % (kPatternCount + 1)); s_song_dirty = true; }
     if (esc_e)   { panic(); enter_play_page(); }
   } else if (s_page == PAGE_SD) {
-    // ---- SD page: file list, ENTER = load, w = save, u = USB drive ----
+    // ---- SD page: named file browser, ENTER = load, w/s = save ----
     for (int i = 0; i < fresh_n; i++) {
       const char c = fresh[i];
-      if (c == 'w') sd_save_item(s_sel_sd);
+      if (c == 'w') {
+        // save: the CURRENT pattern under a new name
+        s_naming = 2;
+        s_wav_name[0] = 0;
+      }
+      if (c == 's') {
+        // save: the CURRENT song chain as a self-contained bundle
+        s_naming = 3;
+        s_wav_name[0] = 0;
+      }
       if (c == 'u') {
         // USB drive mode: hand the whole card to the PC (reset to exit)
         if (s_usb_armed || s_usb_gadget) {
@@ -823,11 +891,23 @@ static void handle_keys() {
         }
       }
     }
-    if (enter_e) sd_load_item(s_sel_sd);
-    if (d.up)    { s_sel_sd = (s_sel_sd + 51) % 52; s_sd_dirty = true; }
-    if (d.down)  { s_sel_sd = (s_sel_sd + 1) % 52; s_sd_dirty = true; }
-    if (d.right) { s_sel_sd = (s_sel_sd + 8) % 52; s_sd_dirty = true; }
-    if (d.left)  { s_sel_sd = (s_sel_sd + 44) % 52; s_sd_dirty = true; }
+    if (enter_e) sd_load_entry(s_sel_sd);
+    if (s_sd_n > 0) {
+      if (d.up)    { s_sel_sd = (s_sel_sd + s_sd_n - 1) % s_sd_n; s_sd_dirty = true; }
+      if (d.down)  { s_sel_sd = (s_sel_sd + 1) % s_sd_n; s_sd_dirty = true; }
+      // left/right: page jumps that CLAMP at the ends (the old modulo
+      // wrap went negative on short lists — the cursor index went
+      // negative and the draw loop read out of bounds, rendering garbage
+      // rows above the PATTERNS header)
+      if (d.right) {
+        const int n = (s_sel_sd + 8 < s_sd_n) ? s_sel_sd + 8 : s_sd_n - 1;
+        if (n != s_sel_sd) { s_sel_sd = n; s_sd_dirty = true; }
+      }
+      if (d.left) {
+        const int n = (s_sel_sd - 8 > 0) ? s_sel_sd - 8 : 0;
+        if (n != s_sel_sd) { s_sel_sd = n; s_sd_dirty = true; }
+      }
+    }
     if (esc_e)   { panic(); enter_play_page(); }
   } else if (s_page == PAGE_PATCH) {
     // ---- PATCH page ----
@@ -836,24 +916,32 @@ static void handle_keys() {
       if (c == '1') { s_sel_osc = 0; s_patch_dirty = true; }
       if (c == '2') { s_sel_osc = 1; s_patch_dirty = true; }
       if (c == '3') { s_sel_osc = 2; s_patch_dirty = true; }
+      if (c == 'f') { s_fine_mode = !s_fine_mode; s_patch_dirty = true; }
       if (c == 'o') cycle_osc_type();
       if (c == 't') cycle_glide();
     }
-    if (d.up)    edit_offset(+1);
-    if (d.down)  edit_offset(-1);
-    if (d.right) edit_offset(+12);
-    if (d.left)  edit_offset(-12);
+    if (s_fine_mode) {
+      // fine mode: up/down = ±10 cents (shift = ±1); left/right disabled —
+      // an accidental octave jump while tuning by ear would be jarring
+      if (d.up)   edit_fine(st.shift ? +1 : +10);
+      if (d.down) edit_fine(st.shift ? -1 : -10);
+    } else {
+      if (d.up)    edit_offset(+1);
+      if (d.down)  edit_offset(-1);
+      if (d.right) edit_offset(+12);
+      if (d.left)  edit_offset(-12);
+    }
     if (esc_e)   { panic(); enter_play_page(); }
   } else if (s_page == PAGE_FX) {
     // ---- FX page ----
     for (int i = 0; i < fresh_n; i++) {
       const char c = fresh[i];
-      if (c == 'o') { synth_set_octaver(synth_octaver() ? 0 : 1); s_fx_dirty = true; }
+      if (c == 'o') { seq_fx_set_octaver(synth_octaver() ? 0 : 1); s_fx_dirty = true; }
     }
-    if (d.up)        { synth_set_crush_bits(synth_crush_bits() + (st.shift ? 4 : 1)); s_fx_dirty = true; }
-    if (d.down)      { synth_set_crush_bits(synth_crush_bits() - (st.shift ? 4 : 1)); s_fx_dirty = true; }
-    if (d.right)     { synth_set_crush_hold(synth_crush_hold()  + (st.shift ? 8 : 1)); s_fx_dirty = true; }
-    if (d.left)      { synth_set_crush_hold(synth_crush_hold()  - (st.shift ? 8 : 1)); s_fx_dirty = true; }
+    if (d.up)        { seq_fx_set_crush_bits(synth_crush_bits() + (st.shift ? 4 : 1)); s_fx_dirty = true; }
+    if (d.down)      { seq_fx_set_crush_bits(synth_crush_bits() - (st.shift ? 4 : 1)); s_fx_dirty = true; }
+    if (d.right)     { seq_fx_set_crush_hold(synth_crush_hold()  + (st.shift ? 8 : 1)); s_fx_dirty = true; }
+    if (d.left)      { seq_fx_set_crush_hold(synth_crush_hold()  - (st.shift ? 8 : 1)); s_fx_dirty = true; }
     if (esc_e)       { panic(); enter_play_page(); }
   } else {
     // ---- PLAY page ----
@@ -1022,7 +1110,8 @@ static void draw_patch_page() {
   M5.Display.fillScreen(TFT_BLACK);
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
   M5.Display.setCursor(0, 0);
-  M5.Display.print("PATCH        TAB=play");
+  if (s_fine_mode) M5.Display.print("PATCH       FIN  TAB=play");
+  else             M5.Display.print("PATCH        TAB=play");
 
   uint8_t cur = synth_current_note();
 
@@ -1035,16 +1124,17 @@ static void draw_patch_page() {
     M5.Display.setTextColor(sel ? TFT_WHITE : TFT_GREENYELLOW,
                             sel ? TFT_NAVY : TFT_BLACK);
     int off = (int)synth_osc_offset(o);
+    int fine = (int)synth_osc_fine(o);
     if (cur != 0xFF) {
       int eff = (int)cur + off;
       if (eff < 0) eff = 0;
       if (eff > 127) eff = 127;
-      M5.Display.printf("%d %-6s %+3d st -> %s", o + 1,
-                        kOscNames[(int)synth_osc_type(o)], off,
+      M5.Display.printf("%d %-6s %+3dst %+3dc -> %s", o + 1,
+                        kOscNames[(int)synth_osc_type(o)], off, fine,
                         note_name((uint8_t)eff));
     } else {
-      M5.Display.printf("%d %-6s %+3d st", o + 1,
-                        kOscNames[(int)synth_osc_type(o)], off);
+      M5.Display.printf("%d %-6s %+3dst %+3dc", o + 1,
+                        kOscNames[(int)synth_osc_type(o)], off, fine);
     }
   }
 
@@ -1059,6 +1149,8 @@ static void draw_patch_page() {
   M5.Display.print("';' up  '.' dn  = +-1 st");
   M5.Display.setCursor(0, 90);
   M5.Display.print("',' lt  '/' rt  = +-12 st");
+  M5.Display.setCursor(0, 100);
+  M5.Display.print("f fine: ';.' +-10c  sh: +-1c");
 }
 
 // ------------------------------------------------------------------
@@ -1091,8 +1183,9 @@ static void draw_seq_page() {
     M5.Display.print(" ALL");
   }
   if (s_saved_at && millis() - s_saved_at < 2000) {
-    M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
-    M5.Display.print(" SAVED");
+    M5.Display.setTextColor(s_saved_label[0] == 'F' ? TFT_RED : TFT_GREEN,
+                            TFT_BLACK);
+    M5.Display.printf(" %s", s_saved_label);
   }
 
   const int ph = seq_playhead();
@@ -1188,8 +1281,9 @@ static void draw_song_page() {
   M5.Display.setCursor(0, 0);
   M5.Display.print("SONG         TAB=page");
   if (s_saved_at && millis() - s_saved_at < 2000) {
-    M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
-    M5.Display.print(" SAVED");
+    M5.Display.setTextColor(s_saved_label[0] == 'F' ? TFT_RED : TFT_GREEN,
+                            TFT_BLACK);
+    M5.Display.printf(" %s", s_saved_label);
   }
 
   // slot viewport: 2 rows x 8 cells of the 32-slot chain; the view follows
@@ -1228,11 +1322,12 @@ static void draw_song_page() {
   M5.Display.setCursor(0, 62);
   M5.Display.print("spc/ent run  o loop  w save");
   M5.Display.setCursor(0, 72);
-  M5.Display.print("e wav export  ,/. slot  ;/. pat");
+  M5.Display.print("e wav  n new  ,/. slot  ;/. pat");
 }
 
 // ------------------------------------------------------------------
-// SD page: file list (song, fx, 50 pattern slots); ENTER loads, w saves
+// SD page: named file browser (patterns / songs sections); ENTER loads,
+// w saves under a new name
 // ------------------------------------------------------------------
 static void draw_sd_page() {
   s_sd_dirty = false;
@@ -1252,44 +1347,98 @@ static void draw_sd_page() {
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
   M5.Display.print("TAB=page");
 
-  // keep the cursor in the visible window
+  // keep the cursor in the visible window (worst case a section header
+  // pushes one row out — cosmetic, acceptable). Never below 0: a
+  // negative scroll once made the loop read out of bounds (garbage rows).
+  if (s_sd_scroll < 0) s_sd_scroll = 0;
   if (s_sel_sd < s_sd_scroll) s_sd_scroll = s_sel_sd;
-  if (s_sel_sd >= s_sd_scroll + kSdRows) s_sd_scroll = s_sel_sd - kSdRows + 1;
+  if (s_sel_sd > s_sd_scroll + kSdRows - 2)
+    s_sd_scroll = s_sel_sd - (kSdRows - 2);
 
-  for (int row = 0; row < kSdRows; row++) {
-    const int idx = s_sd_scroll + row;
-    if (idx >= 52) break;
-    const int y = 12 + row * 13;
+  // one list, two sections: a header row is drawn right before each
+  // section's first entry when it falls inside the window
+  int screen_row = 0;
+  for (int idx = s_sd_scroll; idx < s_sd_n && screen_row < kSdRows; idx++) {
+    const bool section_start = (idx == 0) || (idx == s_sd_pat_n);
+    if (section_start) {
+      const int hy = 12 + screen_row * 13;
+      M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+      M5.Display.setCursor(4, hy);
+      M5.Display.printf("%s", idx == 0 ? "PATTERNS" : "SONGS");
+      screen_row++;
+      if (screen_row >= kSdRows) break;
+    }
+    const int y = 12 + screen_row * 13;
     const bool sel = (idx == s_sel_sd);
     M5.Display.fillRect(0, y - 2, M5.Display.width(), 12,
                         sel ? TFT_NAVY : TFT_BLACK);
     M5.Display.setCursor(4, y);
-    char name[8];
-    if (idx == 0)      strcpy(name, "song");
-    else if (idx == 1) strcpy(name, "fx");
-    else               snprintf(name, sizeof(name), "p%02d", idx - 1);
+    // show the tail of long names (they are <= 30 chars + ".json")
+    char shown[27];
+    const char *nm = s_sd_list[idx].name;
+    const int len = strlen(nm);
+    snprintf(shown, sizeof(shown), "%s", len > 25 ? nm + (len - 25) : nm);
     M5.Display.setTextColor(sel ? TFT_WHITE : TFT_GREENYELLOW,
                             sel ? TFT_NAVY : TFT_BLACK);
-    M5.Display.printf("%-5s", name);
+    M5.Display.printf("%-26s", shown);
     M5.Display.setTextColor(sel ? TFT_WHITE : TFT_DARKGREY,
                             sel ? TFT_NAVY : TFT_BLACK);
-    if (s_sd_sizes[idx] >= 0) M5.Display.printf("%6ub", s_sd_sizes[idx]);
-    else                      M5.Display.print("   ---");
+    M5.Display.printf("%6ub", s_sd_list[idx].size);
+    screen_row++;
+  }
+  if (s_sd_n == 0) {
+    M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    M5.Display.setCursor(4, 24);
+    M5.Display.print(s_sd_pat_n < 0 ? "no card" : "no files");
   }
 
   M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
   M5.Display.setCursor(0, 124);
-  M5.Display.print("ent load  w save  u usb-drive");
+  M5.Display.print("ent load  w pat  s song  u usb");
 }
 
 // ------------------------------------------------------------------
-// WAV export screens: name entry (modal) and progress
+// "new project" confirmation screen (modal): big yellow !, ENTER erases
+// ------------------------------------------------------------------
+static void draw_newproj() {
+  M5.Display.fillScreen(TFT_BLACK);
+
+  // the big yellow exclamation mark
+  M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+  M5.Display.setTextSize(9);
+  M5.Display.setCursor(4, 24);
+  M5.Display.print("!");
+  M5.Display.setTextSize(1);
+
+  M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
+  M5.Display.setCursor(64, 12);
+  M5.Display.print("NEW PROJECT");
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(64, 28);
+  M5.Display.print("Erases ALL 50 patterns");
+  M5.Display.setCursor(64, 40);
+  M5.Display.print("and the song from FLASH");
+  M5.Display.setCursor(64, 52);
+  M5.Display.print("(factory settings back).");
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(64, 72);
+  M5.Display.print("The SD card is untouched.");
+
+  M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  M5.Display.setCursor(0, 124);
+  M5.Display.print("ENT erase   ` / esc cancel");
+}
+
+// ------------------------------------------------------------------
+// Name entry (modal) and WAV export progress screens
 // ------------------------------------------------------------------
 static void draw_wav_naming() {
   M5.Display.fillScreen(TFT_BLACK);
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
   M5.Display.setCursor(0, 0);
-  M5.Display.print("SONG EXPORT      name");
+  if (s_naming == 2)      M5.Display.print("PATTERN SAVE     name");
+  else if (s_naming == 3) M5.Display.print("SONG SAVE        name");
+  else                    M5.Display.print("SONG EXPORT      name");
 
   // input line, size 2 (max ~19 chars visible: show the tail)
   char shown[24];
@@ -1308,7 +1457,7 @@ static void draw_wav_naming() {
   M5.Display.setCursor(0, 68);
   M5.Display.print("ENT save   ` cancel");
   M5.Display.setCursor(0, 92);
-  M5.Display.print("blank name = song_<GUID>.wav");
+  M5.Display.print("blank = pattern_/songproject_<GUID>");
 }
 
 static void draw_export_screen() {
@@ -1381,7 +1530,8 @@ static void draw_status() {
 
   // WAV export modals take over the screen completely
   if (s_usb_drive)         { draw_usb_drive_screen(); return; }
-  if (s_wav_naming)        { draw_wav_naming(); return; }
+  if (s_newproj)           { draw_newproj(); return; }
+  if (s_naming)            { draw_wav_naming(); return; }
   if (wav_export_active()) { draw_export_screen(); return; }
 
   if (s_page == PAGE_PLAY) {

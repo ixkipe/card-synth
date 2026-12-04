@@ -285,50 +285,160 @@ Fourth waveform, cheapest of the batch; no persistence changes.
 Per-oscillator cents detune for rich unison sounds. **Patch-level** (like
 osc type / glide), NOT sequenced per step — the user chose this; the
 Pattern struct and the NVS bank blob stay untouched.
-- [ ] Engine: `synth_set_osc_fine(osc, int8 cents −50…+50)` + getter;
+- [x] Engine: `synth_set_osc_fine(osc, int8 cents −50…+50)` + getter;
       `voice_update_targets()` adds `fine/100.0f` to the note before
       `midi_to_freq()`. Octaver layers, glide and the sequencer inherit
       from the same targets; no per-sample cost.
-- [ ] Persistence: `SavedConfig` += `int8_t osc_fine[3]`; **`kCfgMagic`
-      bumped CSY6 → CSY7**, with the CSY5→CSY6 fallback pattern: old saves
-      keep their patterns (bank blob), patch settings load as defaults
-      once.
-- [ ] UI: PATCH page only (edits apply live as usual). Fine-mode toggle
-      mirroring SEQ's `a` ALL-edit: in fine mode `;`/`.` = ±10 cents
-      (plain) and ±1 cent (shift) — per the user's ±10-coarse / 1-cent-fine
-      choice; the existing semitone/octave combos are unchanged. Mode
-      indicator in the PATCH header; `+NNc` shown for the selected osc.
-- [ ] SD pattern JSON `meta` optionally writes the fine offsets
+- [x] Persistence: `SavedConfig` += `int8_t osc_fine[3]`; **`kCfgMagic`
+      bumped CSY6 → CSY7** — and better than the defaults-once fallback
+      planned: the new field sits in the struct's former tail padding, so
+      `sizeof(SavedConfig)` stays 72 and a **CSY6 config loads at the same
+      size** (patch settings fully preserved, fine reads as 0). Fine
+      values are only applied for the CSY7 magic (a CSY6 save's tail is
+      padding, not data); guarded by a `static_assert` on the size.
+- [x] UI: PATCH page only (edits apply live as usual). Fine-mode toggle
+      `f` (header shows `FIN`): in fine mode up/down = ±10 cents
+      (shift = ±1 cent, matching the user's ±10-coarse / 1-cent-fine
+      choice); left/right octave jumps are disabled while fine to avoid
+      accidental jumps while tuning by ear. All three rows now show
+      `+NNc` next to the semitone offset. Existing semitone/octave
+      combos unchanged outside fine mode.
+- [x] SD pattern JSON `meta` writes the fine offsets
       (reference only — import stays patch-untouched).
-- [ ] WAV export needs zero changes (renders the live patch).
+- [x] WAV export needs zero changes (renders the live patch) — verified
+      by inspection.
+- [x] Compile verified (58% flash / 23% RAM) and flashed to the device.
 - Deliverable: unison detune per oscillator, survives save/load.
 
-### Phase 18 — Named song bundles on SD
-Multiple songs as **self-contained, shareable single files** (the user
-chose bundles over chain-only, and named over numbered slots).
-- [ ] Format: `/card-synth/songs/<name>.json`,
-      `"type":"cardsynth-songbook","version":1`: the 32-slot chain + loop
-      flag + full pattern data (steps/rests/root) for every referenced
-      slot, keyed by slot index; a pattern referenced by two slots is
-      written once. Worst case ~50 patterns ≈ 20–25 KB.
-- [ ] Export: serialize the current chain + every referenced pattern from
-      flash slots.
-- [ ] Import: read into a **heap buffer with a size cap** (the current
-      imports use stack `buf[4100]` — too small for bundles; this is the
-      one deliberate change in the import path). Load writes the bundled
-      patterns into their recorded flash slots (overwrite documented in
-      the README) and loads the chain; slot values clamped 0..50.
-- [ ] UI: name entry via the existing WAV-export naming modal
-      (alphanumeric, ≤ 30 chars, GUID fallback not needed — a bundle
-      requires a name; cancel = `` ` ``). Dynamic scrolling list of
-      `songs/*.json` on the SD page below `fx`: ENTER = load, `w` = save
-      the current chain as a bundle. `SAVED`/`LOADED`/`FAILED` flash as
-      elsewhere.
-- [ ] Keep `song.json` untouched — the quick chain-only export stays;
-      bundles are the archival/shareable form.
-- [ ] README/spec updates for all three features.
-- Deliverable: self-contained named songs that move via the SD page or
-  USB drive mode.
+### Phase 18 — Named self-contained songs + named patterns on SD
+(Rescoped 2026-12-04, Phase 19 follow-up: the user re-imagined the JSON
+system — fx.json is dropped (FX is per-pattern now) and `song.json`/
+`pNN.json` slot-binding is retired in favor of WAV-style naming.
+Implemented + flashed the same day.)
+- [x] **Pattern files**: `/card-synth/patterns/<name>.json`,
+      `"type":"cardsynth-pattern","version":2` — root, rests, steps +
+      a `settings` block with everything per-pattern (scale, bpm, fine,
+      octaver, crush bits/hold, osc types, glide). The old `meta` block
+      is gone (types/glide are IN the pattern now). **v1 tolerance**:
+      files with only steps/root/rests import as pattern-only, so the
+      1.0-era PC-side `pNN.json` files stay loadable.
+- [x] **Song bundles**: `/card-synth/songs/<name>.json`,
+      `"type":"cardsynth-songbook","version":1` — the 32-slot chain +
+      loop flag + FULL pattern data (v2 incl. settings) for every
+      referenced slot, deduped (a slot referenced twice is written once).
+      Worst case ~50 patterns ≈ 25 KB.
+- [x] **Naming**: WAV-export naming modal generalized to a target
+      (`s_naming`: 1 = WAV export, 2 = SD pattern save, 3 = SD song-bundle
+      save) — alphanumeric ≤ 30 chars, DEL, cancel with `` ` ``; blank
+      name falls back to `<name>_<GUID>.json` (hardware RNG).
+- [x] **SD page rebuild**: one scrolling list with two sections
+      (PATTERNS / SONGS, directory-enumerated with cached sizes), cursor
+      wraps across everything; ENTER = load into the synth. Save keys
+      are section-independent (user decision, 2026-12-04 follow-up):
+      `w` = save the CURRENT pattern, `s` = save the current chain as a
+      bundle — this also dissolves the empty-SONGS-section dead end
+      (the first bundle is always reachable via `s`). The fixed 52-row
+      list (song/fx/p01..p50), `song.json` and `fx.json` are retired.
+- [x] **Import semantics**: pattern → loads into the CURRENT pattern
+      (settings included, `seq_apply_current_settings()` re-pushes);
+      bundle → restores the bundled patterns into their recorded slot
+      numbers (overwriting what is there — documented in the README) and
+      loads the chain. `SAVED`/`LOADED`/`FAILED` flashes as elsewhere.
+- [x] **Import buffer**: all imports read into a heap buffer with a
+      64 KB cap (`read_file()` helper) — replaces the old stack
+      `buf[4100]` path.
+- [x] **Sequencer**: per-slot setters/getters for the new fields (scale,
+      bpm, fine, FX, types, glide) next to the existing
+      `seq_pat_set_*` — clamping + tamper-shadow refresh as everywhere.
+- [x] USB drive mode untouched (files visible on the PC as before).
+- [x] README rewritten (SD section, saving notes); spec had no SD detail.
+- [x] **Host unit tests** (new `tools\test-sdjson.ps1` + `test\sdjson_test.cpp`
+      + `test\hoststub\` in-memory SD/Arduino shims): compiles the REAL
+      `sd_files.cpp` against a fake pattern store — 24 checks: v2 pattern
+      round trip, v1 tolerance (settings untouched), bundle chain/dedup/
+      restore, directory scan, malformed rejection, blank-name GUID
+      fallback. All green; `test-usbmidi.ps1` still green.
+- [x] Compile (59% flash / 27% RAM) + flashed.
+- [ ] On-device: round trip on the real card (save pattern, reload,
+      bundle export/import via USB drive), long-name display, v1 file
+      import from the 1.0-era pNN.json exports.
+- Deliverable: self-contained named songs that share nothing, named
+  pattern files, no redundant fx.json/song.json.
+
+### Phase 20 — New project (2026-12-04)
+User request: one more 1.1 feature — erase all patterns + song from
+FLASH (not the SD card) and reset factory settings, with a big yellow-!
+warning and confirmation.
+- [x] `seq_wipe_project()`: clears the whole `cardsynth` NVS namespace
+      (bank blob + config + legacy patN), resets all 50 patterns to
+      factory in RAM (pattern_defaults: 1/16, 120 BPM, no glide/fine/FX,
+      square oscs, C4 roots, empty steps), empties the song chain +
+      loop, resyncs the tamper shadow, zeroes the live osc-offset
+      snapshot and re-pushes defaults to the engine.
+- [x] UI: SONG page key `n` (user placed it here, not the SD page) opens
+      a full-screen modal: big yellow `!` (text size 9), what gets
+      erased, "The SD card is untouched", `ENT erase  \` / esc cancel`.
+      Confirm stops song + pattern transport, panics, wipes, and flashes
+      **ERASED** on the page header (the header flash label was
+      generalized to `s_saved_label` so SAVED/ERASED/FAILED all flow
+      through it).
+- [x] Docs: file-top key map, README SONG table + hint line.
+- [x] Compile verified.
+- [ ] On-device: wipe with saved patterns present (serial shows
+      `[nvs] project wiped from flash`), reboot → factory state, SD
+      files intact.
+- Deliverable: a clean-slate reset one keypress away, guarded by the
+  confirmation.
+
+### Phase 19 — Per-pattern settings: scale, tempo, fine, FX, types, glide
+User request after Phase 17: scale, FX, fine-tune — and (the "most
+important" addition) **tempo** — were global; all four now live in each
+pattern and apply live on every pattern switch (including song-chain
+boundaries, so a chain runs each pattern at its own tempo). A follow-up
+request added **oscillator types and glide** to the per-pattern set.
+This supersedes Phase 17's patch-level fine-tune decision (fine moves
+into the Pattern) and the "types/offsets/glide stay global" note — only
+the live osc-offset snapshot remains a global-patch value (offsets are
+per-step per-pattern anyway).
+- [x] `Pattern` += `scale`, `fine[3]`, `octaver`, `crush_bits`,
+      `crush_hold`, `bpm_x10` (52 → 60 bytes; `static_assert`ed).
+      `PatternLegacy` (52 bytes) preserved for the bank migration.
+- [x] `push_pattern_settings()` — one function pushes a pattern's four
+      settings into the live state (s_scale/s_bpm caches + engine fine/
+      FX). Called on every switch point: `seq_set_pattern`,
+      `song_advance`, `seq_song_run(true)`, `ext_transport_start`
+      (MIDI master START), and boot. `seq_pat_push_settings(slot)` is
+      the no-switch variant for the WAV export.
+- [x] UI setters are per-pattern: tempo keys (`seq_set_bpm` writes
+      `bpm_x10`), scale `o` (`seq_set_scale`), FX page (`seq_fx_set_*`),
+      fine mode (`seq_set_fine`). The synth setters stay engine-internal.
+- [x] NVS migration: bank records 52 → 60 bytes. A 1.0-era bank migrates
+      field-by-field and **every pattern is seeded from the config's
+      global settings** (last tempo/scale/fine/FX), so the upgrade is
+      invisible until a per-pattern edit. Config-only boots (no bank)
+      seed the same way; `patN`-era saves handled in the same pass. The
+      config's bpm/scale/FX fields are now only that seed; the global
+      patch (osc types/offsets/glide) applies as before, and boot pushes
+      the current pattern's settings (`seq_apply_current_settings()`).
+- [x] Phase 19 follow-up (same day): **osc types + glide per pattern** —
+      `Pattern` += `osc_type[3]` + `glide` ms (60 → 64 bytes, asserted);
+      three-tier bank migration (64 / 60 / 52-byte records, each tier
+      seeded with only what it lacks); `seq_set_osc_type()` /
+      `seq_set_glide_ms()` wrappers; PLAY+PATCH `o`/`t` cycles routed
+      through them; `push_pattern_settings()` pushes types+glide too.
+- [x] WAV export: each chain slot renders with its own tempo/scale/
+      fine/FX (`enter_slot()` pushes per slot, `s_total` sums per-slot
+      step lengths); live settings restored at finish/abort.
+- [x] Latent export bug fixed: the chain's FIRST step was never fired
+      (`reset_render_state` fired nothing; only `advance_position`
+      fired) — the first 16th of every export rendered as silence. Now
+      `enter_slot()` fires the slot's first step.
+- [x] SD `fx.json` import routes through `seq_fx_set_*` (per-pattern).
+- [x] README/spec updated. Compile verified (58% flash / 24% RAM).
+- [ ] On-device: migration log line (`[nvs] 1.0 pattern bank migrated`),
+      per-pattern tempo/FX switches, song with mixed tempi, export.
+- Deliverable: switching patterns brings their scale/tempo/fine/FX with
+  them; songs chain patterns with independent grooves.
 
 ## Timeline estimate
 ~4–5 weeks remaining (Phases 2–7). Playable mono synth after Phase 2; sequenced after Phase 3.
@@ -374,3 +484,98 @@ and old saves never hold 3). Compile verified: 58% flash / 23% RAM.
 Remaining (deferred to the morning): flash to the device, heartbeat CPU
 check (expected ≪25% worst case; LUT fallback stands by), listen test,
 and a user save (`w`) to confirm the sine type survives NVS round-trip.
+2026-12-04: **Phase 17 implemented** (patch-level ±50-cent fine-tune:
+`synth_set_osc_fine()` folds cents into `voice_update_targets()` as a
+fraction of a semitone — octaver layers/glide/sequencer inherit for free,
+no per-sample cost; NVS CSY7 with the tail-pad trick so CSY6 configs load
+fully intact at the same struct size with fine = 0 (static_assert'd);
+PATCH page `f` fine-mode toggle, ±10/±1-cent editing, `FIN` header
+indicator, `+NNc` on all rows; SD meta writes fine, README updated).
+Compile verified: 58% flash / 23% RAM. **Flashed**; the CSY6 upgrade path
+awaits first boot on device (serial should show `[nvs] CSY6 config loaded
+(fine-tune defaults to 0 cents)` and the patch settings intact; then a
+user `w` converts to CSY7). Remaining on device: fine-mode listen test
+(two sines ±10 cents for the unison beat), CSY7 round-trip.
+2026-12-04: **Phase 19 implemented** (user request: scale, FX, fine-tune
+and — "most importantly" — tempo are now PER PATTERN, applied live on
+every pattern switch incl. song boundaries; supersedes the Phase 17
+patch-level fine-tune decision). Pattern 52→60 bytes with `PatternLegacy`
+bank migration (1.0 banks seeded from the config's global settings, so
+the upgrade is invisible); one `push_pattern_settings()` used by all
+switch paths; UI setters write the current pattern; WAV export walks
+each slot at its own tempo/scale/FX and restores live state after. Also
+fixed a latent export bug: the chain's first step was never fired (every
+export started with a silent 16th). Compile verified: 58% flash / 24%
+RAM. Remaining: flash + on-device migration/switch/export test.
+2026-12-04: **Phase 19 follow-up implemented** (user request: oscillator
+types and glide are also per-pattern now — `o`/`t` on PLAY and PATCH
+write the current pattern; Pattern 60→64 bytes with a THREE-tier bank
+migration: 64 current / 60 Phase 19 / 52 1.0, each tier seeded from the
+config with only what it lacks, so any prior save survives intact).
+Compile verified: 58% flash / 25% RAM; **flashed**. Remaining on device:
+migration log line, per-pattern switch test (tempo/FX/types/glide all
+following the pattern), song with mixed tempi, WAV export listen test,
+then `w` to write the 64-byte bank.
+2026-12-04: **Phase 18 rescoped** (user re-imagined the JSON system after
+Phase 19 landed): named pattern files (v2, settings block, v1 tolerant),
+named self-contained song bundles, WAV-style naming for both, fx.json
+and song.json and pNN slot-binding retired. User decisions locked:
+one-list/two-sections SD browser, bundle import restores into recorded
+slots (overwrite documented), song.json retired. Feasibility confirmed —
+naming modal, heap-buffer import, and per-slot setters are the real work;
+~3-4 days. Awaiting go.
+2026-12-04: **Phase 18 implemented and flashed** (following the Phase 19
+hardware sign-off). New SD system live: named v2 pattern files (settings
+block incl. all per-pattern values, v1-tolerant), named self-contained
+song bundles (chain + loop + deduped full patterns), generalized naming
+modal, rebuilt SD page (one list, PATTERNS/SONGS sections, directory
+enumeration, wrap cursor); fx.json / song.json / pNN slot-binding
+retired; heap-buffer imports with a 64 KB cap; per-slot settings
+accessors in the sequencer. NEW host test suite `tools\test-sdjson.ps1`
+(24 checks over the real sd_files.cpp with an in-memory SD shim) — all
+pass, test-usbmidi.ps1 unaffected. Compile: 59% flash / 27% RAM.
+2026-12-04: **SD page save keys changed per user** (fixing the
+empty-SONGS-section dead end I had built): `w` now ALWAYS saves the
+current pattern, `s` ALWAYS saves the current chain as a bundle — the
+cursor is for loading only. Hint line, file-top docs, README updated;
+compile + sdjson host test green; **flashed**.
+2026-12-04: **Load-FAILED bug reported by the user and fixed**: imports
+got the LISTED file name (`foo.json`) but the path builder re-sanitized
+(the dot is stripped) and re-appended `.json` — every load looked for
+`foojson.json` and failed, while saves (typed base names) worked. Two
+fixes: `entry_path()` now strips a trailing `.json` before sanitizing
+(the import API accepts both base and listed names — the robust fix),
+and `sd_load_entry()` strips the extension too. The sdjson host test now
+imports via the scanned listed name for both patterns and bundles (it
+had only used base names — exactly why this slipped through); 26 checks
+green. **Flashed**; the user's saved files load as-is (no re-save
+needed).
+2026-12-04: **GUID fallback names prefixed per user**: blank names now
+save as `pattern_<GUID>.json` (patterns) and `songproject_<GUID>.json`
+(song bundles), built directly (the sanitizer would strip the
+underscore). Two more latent bugs the sdjson test caught while verifying
+this: (1) the IMPORT path buffers were `char[40]` — a `songproject_`
+name needs 42 chars, silently truncating the lookup path (all four path
+buffers now 64, also fixing 30-char names); (2) the name sanitizer
+stripped underscores, breaking round trips of underscore-carrying names
+— '_' is now allowed (path-safe, and the on-device modal never emits
+one). Naming-modal hint + README updated; 31 sdjson checks green;
+**flashed**.
+2026-12-04: **SD page left/right navigation bug (user report) fixed**:
+with fewer than 8 files the modulo wrap `(sel + n - 8) % n` went
+NEGATIVE — the cursor index went negative, the draw loop read out of
+bounds before `s_sd_list[]` and rendered garbage rows above the PATTERNS
+header (the "unnamed row, 0b/4b" the user saw). Right-wrap also jumped
+past the end. Both fixed: left/right now jump ±8 **clamped at the
+ends** (right stops at the last file, left at the first, no wrap);
+up/down still wrap (that's how the cursor reaches the SONGS section);
+`draw_sd_page` clamps the scroll defensively. Compile verified;
+**flashed**.
+2026-12-04: **Phase 20 implemented (new project)** — user request for
+1.1: SONG page `n` opens the yellow-! confirmation; ENTER wipes the
+flash project state (NVS namespace cleared, all 50 patterns + song +
+config back to factory, SD untouched) with ERASED flashed on the header
+(header label generalized). User placed the key on the SONG page rather
+than SD. Compile verified; awaiting flash + on-device wipe test.
+Remaining: on-device round trip (save/reload a pattern, bundle
+export/import, v1 file import, USB-drive transfer).

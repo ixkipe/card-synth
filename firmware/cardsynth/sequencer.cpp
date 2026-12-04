@@ -22,7 +22,41 @@ struct Pattern {
   int8_t   offsets[kStepCount][kOscCount];  // per-step, per-osc semitones
   uint16_t mute;                            // bit per step: rest (no sound)
   uint8_t  root;                            // root when no key is held
+  // --- per-pattern settings (Phase 19; apply live on pattern select) ---
+  int8_t   scale;                           // 0..4 -> 1/1 1/2 1/4 1/8 1/16
+  int8_t   fine[kOscCount];                 // cents -50..+50 per osc
+  uint8_t  octaver;                         // 0 off, 1 = +1
+  uint8_t  crush_bits;                      // 2..16 (16 = clean)
+  uint8_t  crush_hold;                      // 1..64 samples (1 = off)
+  uint16_t bpm_x10;                         // tempo 20..300 -> 200..3000
+  // --- per-pattern patch (Phase 19 follow-up) ---
+  uint8_t  osc_type[kOscCount];             // OscType 0..3 per osc
+  uint8_t  glide;                           // portamento ms (0/20/50/100/200)
 };
+
+// Migration tiers for the NVS bank blob. The current Pattern's first
+// fields are byte-identical to these layouts (fields are only ever
+// appended), so a tier is read field-by-field into the current Pattern
+// and the missing tail is defaulted / seeded from the config.
+struct PatternLegacy {                    // 1.0 era: 52 bytes
+  int8_t   offsets[kStepCount][kOscCount];
+  uint16_t mute;
+  uint8_t  root;
+};
+struct PatternPhase19 {                   // Phase 19: 60 bytes (global types/glide)
+  int8_t   offsets[kStepCount][kOscCount];
+  uint16_t mute;
+  uint8_t  root;
+  int8_t   scale;
+  int8_t   fine[kOscCount];
+  uint8_t  octaver;
+  uint8_t  crush_bits;
+  uint8_t  crush_hold;
+  uint16_t bpm_x10;
+};
+static_assert(sizeof(PatternLegacy)  == 52, "legacy bank layout drifted");
+static_assert(sizeof(PatternPhase19) == 60, "Phase 19 bank layout drifted");
+static_assert(sizeof(Pattern)        == 64, "bank blob layout drifted");
 
 static Pattern s_patterns[kPatternCount];
 static Pattern s_shadow[kPatternCount];   // pristine copy: tamper detection
@@ -64,10 +98,23 @@ static bool    s_song_tail   = false;
 static const int        kScaleDen[5]  = { 1, 2, 4, 8, 16 };
 static const char *const kScaleName[5] = { "1/1", "1/2", "1/4", "1/8", "1/16" };
 
+// per-pattern settings defaults (seq_init + NVS migrations)
+static void pattern_defaults(Pattern &p) {
+  p.scale      = 4;                  // 1/16 (default per spec)
+  for (int o = 0; o < kOscCount; o++) p.fine[o] = 0;
+  p.octaver    = 0;
+  p.crush_bits = 16;                 // clean
+  p.crush_hold = 1;                  // off
+  p.bpm_x10    = 1200;               // 120 BPM
+  for (int o = 0; o < kOscCount; o++) p.osc_type[o] = 0;   // square
+  p.glide      = 0;                  // glide off
+}
+
 void seq_init() {
   for (int i = 0; i < kPatternCount; i++) {
     memset(&s_patterns[i], 0, sizeof(Pattern));
     s_patterns[i].root = 60;                 // C4 default root
+    pattern_defaults(s_patterns[i]);
     shadow_sync(i);
   }
   s_pattern = 0;
@@ -94,6 +141,10 @@ static uint64_t step_duration_us() {
   const float beats = 4.0f / (float)kScaleDen[s_scale];
   return (uint64_t)(60.0e6f / s_bpm * beats);
 }
+
+// defined below (settings section): pushes a pattern's scale/tempo/fine/
+// FX into the live state — used by every pattern-switch path
+static void push_pattern_settings(const Pattern &p);
 
 // ------------------------------------------------------------------
 // external clock helpers
@@ -138,6 +189,9 @@ static void ext_transport_start(int step, int song_slot) {
   s_ext = true;
   s_first_clock = true;
   s_clk = 0;
+  // a song START switched s_pattern: push that pattern's own scale/
+  // tempo/fine/FX (outside the spinlock — the push writes engine state)
+  push_pattern_settings(s_patterns[s_pattern]);
 }
 
 static void ext_transport_stop() {
@@ -353,6 +407,7 @@ static bool song_advance() {
   if (n >= kSongSlots) return false;
   s_song_pos = n;
   s_pattern = s_song[n] - 1;     // edits follow what is heard
+  push_pattern_settings(s_patterns[s_pattern]);   // the slot's own sound
   return true;
 }
 
@@ -457,6 +512,7 @@ bool seq_song_run(bool run) {
     s_next_us = (uint64_t)esp_timer_get_time();
     s_running = true;
     portEXIT_CRITICAL(&s_seq_mux);
+    push_pattern_settings(s_patterns[s_pattern]);   // outside the spinlock
   } else {
     portENTER_CRITICAL(&s_seq_mux);
     s_song_mode = false;
@@ -473,9 +529,67 @@ bool seq_song_run(bool run) {
 bool seq_song_playing() { return s_song_mode && s_running; }
 int  seq_song_pos() { return s_song_mode ? s_song_pos : -1; }
 
+// ------------------------------------------------------------------
+// per-pattern settings (Phase 19): scale, tempo, fine-tune and FX live in
+// each Pattern. The live state (the s_scale/s_bpm caches plus the synth
+// engine's fine/FX) is PUSHED from the current pattern on every pattern
+// switch — including song-chain boundaries and a MIDI master's START.
+// ------------------------------------------------------------------
+static void push_pattern_settings(const Pattern &p) {
+  int sc = p.scale;
+  if (sc < 0) sc = 0;
+  if (sc > 4) sc = 4;
+  s_scale = sc;
+  s_clk = 0;                       // external boundary counter: resync
+  float bpm = (float)p.bpm_x10 / 10.0f;
+  if (bpm < 20.0f)  bpm = 20.0f;
+  if (bpm > 300.0f) bpm = 300.0f;
+  s_bpm = bpm;
+  for (int o = 0; o < kOscCount; o++) synth_set_osc_fine(o, p.fine[o]);
+  synth_set_octaver(p.octaver ? 1 : 0);
+  synth_set_crush_bits(p.crush_bits);
+  synth_set_crush_hold(p.crush_hold);
+  // per-pattern patch: oscillator types + glide time
+  for (int o = 0; o < kOscCount; o++) {
+    const uint8_t t = (p.osc_type[o] <= (uint8_t)OscType::Sine)
+                        ? p.osc_type[o] : (uint8_t)OscType::Square;
+    synth_set_osc_type(o, (OscType)t);
+  }
+  synth_set_glide_ms((float)p.glide);
+}
+
+void seq_apply_current_settings() {
+  push_pattern_settings(s_patterns[s_pattern]);
+}
+
+void seq_pat_push_settings(int slot) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  push_pattern_settings(s_patterns[slot]);   // no s_pattern change (export)
+}
+
+float seq_pat_bpm(int slot) {
+  if (slot < 0 || slot >= kPatternCount) return 120.0f;
+  float bpm = (float)s_patterns[slot].bpm_x10 / 10.0f;
+  if (bpm < 20.0f)  bpm = 20.0f;
+  if (bpm > 300.0f) bpm = 300.0f;
+  return bpm;
+}
+
+int seq_pat_scale(int slot) {
+  if (slot < 0 || slot >= kPatternCount) return 4;
+  int sc = s_patterns[slot].scale;
+  if (sc < 0) sc = 0;
+  if (sc > 4) sc = 4;
+  return sc;
+}
+
 void seq_set_bpm(float bpm) {
+  // the tempo keys: write the CURRENT pattern's tempo (per-pattern);
+  // the live s_bpm cache updates directly (no re-push needed)
   if (bpm < 20.0f)   bpm = 20.0f;
   if (bpm > 300.0f)  bpm = 300.0f;
+  s_patterns[s_pattern].bpm_x10 = (uint16_t)(bpm * 10.0f + 0.5f);
+  shadow_sync(s_pattern);
   s_bpm = bpm;
 }
 float seq_bpm() {
@@ -489,19 +603,75 @@ float seq_bpm() {
 void seq_set_pattern(int index) {
   if (index < 0) index = 0;
   if (index >= kPatternCount) index = kPatternCount - 1;
+  if (s_pattern == index) return;
   s_pattern = index;
+  push_pattern_settings(s_patterns[index]);   // the pattern's own sound
 }
 int seq_pattern() { return s_pattern; }
 
 void seq_set_scale(int index) {
   if (index < 0) index = 0;
   if (index > 4) index = 4;
+  s_patterns[s_pattern].scale = (int8_t)index;
+  shadow_sync(s_pattern);
   s_scale = index;
   s_clk = 0;   // external clock: resync the boundary counter
 }
 int seq_scale() { return s_scale; }
 const char *seq_scale_name(int index) {
   return (index >= 0 && index <= 4) ? kScaleName[index] : kScaleName[4];
+}
+
+// UI FX/fine edits: write the CURRENT pattern and push to the engine
+void seq_set_fine(int osc, int8_t cents) {
+  if (osc < 0 || osc >= kOscCount) return;
+  if (cents < kFineMin) cents = kFineMin;
+  if (cents > kFineMax) cents = kFineMax;
+  s_patterns[s_pattern].fine[osc] = cents;
+  shadow_sync(s_pattern);
+  synth_set_osc_fine(osc, cents);
+}
+
+void seq_fx_set_octaver(int mode) {
+  if (mode < 0) mode = 0;
+  if (mode > 1) mode = 1;
+  s_patterns[s_pattern].octaver = mode ? 1 : 0;
+  shadow_sync(s_pattern);
+  synth_set_octaver(mode);
+}
+
+void seq_fx_set_crush_bits(int bits) {
+  if (bits < 2)   bits = 2;
+  if (bits > 16)  bits = 16;
+  s_patterns[s_pattern].crush_bits = (uint8_t)bits;
+  shadow_sync(s_pattern);
+  synth_set_crush_bits(bits);
+}
+
+void seq_fx_set_crush_hold(int hold) {
+  if (hold < 1)  hold = 1;
+  if (hold > 64) hold = 64;
+  s_patterns[s_pattern].crush_hold = (uint8_t)hold;
+  shadow_sync(s_pattern);
+  synth_set_crush_hold(hold);
+}
+
+// per-pattern patch: oscillator type + glide time (the o / t cycles on
+// PLAY and PATCH write the CURRENT pattern, then the engine)
+void seq_set_osc_type(int osc, OscType type) {
+  if (osc < 0 || osc >= kOscCount) return;
+  if ((int)type < 0 || (int)type > (int)OscType::Sine) return;
+  s_patterns[s_pattern].osc_type[osc] = (uint8_t)type;
+  shadow_sync(s_pattern);
+  synth_set_osc_type(osc, type);
+}
+
+void seq_set_glide_ms(float ms) {
+  if (ms < 0.0f) ms = 0.0f;
+  const uint8_t stored = (uint8_t)(ms + 0.5f);   // cycle values are 0..200
+  s_patterns[s_pattern].glide = stored;
+  shadow_sync(s_pattern);
+  synth_set_glide_ms((float)stored);
 }
 
 void seq_set_step_offset(int step, int osc, int8_t semitones) {
@@ -571,6 +741,93 @@ void seq_pat_set_root(int slot, uint8_t note) {
   shadow_sync(slot);
 }
 
+// ------------------------------------------------------------------
+// per-slot settings accessors (SD named-pattern import / song-bundle
+// restore). Each setter clamps and refreshes the tamper shadow; a write
+// to the CURRENT pattern does not re-push — the caller decides
+// (sd_load_entry calls seq_apply_current_settings() afterwards).
+void seq_pat_set_scale(int slot, int index) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  if (index < 0) index = 0;
+  if (index > 4) index = 4;
+  s_patterns[slot].scale = (int8_t)index;
+  shadow_sync(slot);
+}
+
+void seq_pat_set_bpm(int slot, float bpm) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  if (bpm < 20.0f)  bpm = 20.0f;
+  if (bpm > 300.0f) bpm = 300.0f;
+  s_patterns[slot].bpm_x10 = (uint16_t)(bpm * 10.0f + 0.5f);
+  shadow_sync(slot);
+}
+
+void seq_pat_set_fine(int slot, int osc, int8_t cents) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  if (osc < 0 || osc >= kOscCount) return;
+  if (cents < kFineMin) cents = kFineMin;
+  if (cents > kFineMax) cents = kFineMax;
+  s_patterns[slot].fine[osc] = cents;
+  shadow_sync(slot);
+}
+
+void seq_pat_set_fx(int slot, int octaver, int bits, int hold) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  if (octaver < 0) octaver = 0;
+  if (octaver > 1) octaver = 1;
+  if (bits < 2)   bits = 2;
+  if (bits > 16)  bits = 16;
+  if (hold < 1)   hold = 1;
+  if (hold > 64)  hold = 64;
+  s_patterns[slot].octaver    = (uint8_t)octaver;
+  s_patterns[slot].crush_bits = (uint8_t)bits;
+  s_patterns[slot].crush_hold = (uint8_t)hold;
+  shadow_sync(slot);
+}
+
+void seq_pat_set_osc_type(int slot, int osc, int type) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  if (osc < 0 || osc >= kOscCount) return;
+  if (type < 0 || type > (int)OscType::Sine) type = 0;
+  s_patterns[slot].osc_type[osc] = (uint8_t)type;
+  shadow_sync(slot);
+}
+
+void seq_pat_set_glide(int slot, uint8_t ms) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  s_patterns[slot].glide = ms;
+  shadow_sync(slot);
+}
+
+int8_t seq_pat_fine(int slot, int osc) {
+  if (slot < 0 || slot >= kPatternCount) return 0;
+  if (osc < 0 || osc >= kOscCount) return 0;
+  return s_patterns[slot].fine[osc];
+}
+
+int seq_pat_octaver(int slot) {
+  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].octaver : 0;
+}
+
+int seq_pat_crush_bits(int slot) {
+  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].crush_bits : 16;
+}
+
+int seq_pat_crush_hold(int slot) {
+  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].crush_hold : 1;
+}
+
+int seq_pat_osc_type(int slot, int osc) {
+  if (slot < 0 || slot >= kPatternCount) return 0;
+  if (osc < 0 || osc >= kOscCount) return 0;
+  if (s_patterns[slot].osc_type[osc] > (uint8_t)OscType::Sine) return 0;
+  return s_patterns[slot].osc_type[osc];
+}
+
+int seq_pat_glide(int slot) {
+  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].glide : 0;
+}
+
 const void *seq_pattern_ptr() { return &s_patterns[s_pattern]; }
 
 // tamper check: report any byte of the pattern bank that changed without
@@ -630,7 +887,19 @@ int seq_playhead() { return s_playhead; }
 // they are loaded once and dropped from NVS on the next save.
 // CSY6: song chain grew to kSongSlots slots — old CSY5 configs fall back
 // to defaults (song/patch/FX only; patterns live in the bank blob).
-static constexpr uint32_t kCfgMagic = 0x43535936;   // "CSY6"
+// CSY7: per-osc fine-tune appended. `osc_fine[3]` sits in the struct's
+// former tail padding, so sizeof is UNCHANGED: a CSY6 config loads at the
+// same size (its zeroed pad reads as 0 cents) and patch settings survive
+// the upgrade; fine values are only APPLIED for CSY7 magic (defensive —
+// a CSY6 save's tail bytes are padding, not data).
+// Phase 19: scale/tempo/fine/FX moved INTO the Pattern (bank records 52 →
+// 60 bytes). A 1.0-era bank (52-byte records) is migrated field-by-field
+// and every pattern is SEEDED from the config's global settings, so the
+// upgrade changes nothing until per-pattern edits happen. The config's
+// bpm/scale/octaver/crush fields are now only that seed (kept for future
+// migrations) — the per-pattern values in the bank win once present.
+static constexpr uint32_t kCfgMagic  = 0x43535937;   // "CSY7"
+static constexpr uint32_t kCfgMagic6 = 0x43535936;   // "CSY6" (pre-fine-tune)
 static bool s_nvs_legacy = false;   // loaded from the legacy patN format
 
 struct SavedConfig {
@@ -645,7 +914,53 @@ struct SavedConfig {
   int32_t  crush_hold;
   uint8_t  song[kSongSlots];
   uint8_t  song_loop;
+  int8_t   osc_fine[kOscCount];      // CSY7: fills the old tail padding
 };
+static_assert(sizeof(SavedConfig) == 72,
+              "SavedConfig layout drifted — the CSY6 upgrade path assumes "
+              "osc_fine sits in the old tail padding (size must stay 72)");
+
+// ------------------------------------------------------------------
+// "new project": erase patterns + song + config from FLASH (the whole
+// cardsynth NVS namespace — bank blob, config, legacy patN) and reset
+// the RAM state to factory defaults (per-pattern settings included:
+// 1/16, 120 BPM, no glide/fine/FX, square oscillators, C4 roots; empty
+// song chain). The SD card is never touched. Silence the transport
+// before calling (the UI panics first).
+bool seq_wipe_project() {
+  Preferences prefs;
+  bool ok = prefs.begin("cardsynth", false);
+  if (ok) {
+    prefs.clear();
+    prefs.end();
+    Serial.println("[nvs] project wiped from flash (new project)");
+  } else {
+    Serial.println("[nvs] wipe: cannot open prefs (RAM reset only)");
+  }
+  s_nvs_legacy = false;
+
+  for (int i = 0; i < kPatternCount; i++) {
+    memset(&s_patterns[i], 0, sizeof(Pattern));
+    s_patterns[i].root = 60;                 // C4 default root
+    pattern_defaults(s_patterns[i]);
+    shadow_sync(i);
+  }
+  for (int i = 0; i < kSongSlots; i++) s_song[i] = 0;
+  s_song_loop = false;
+  s_song_mode = false;
+  s_song_pos = -1;
+  s_song_tail = false;
+  s_pattern = 0;
+  s_scale = 4;
+  s_bpm = 120.0f;
+  s_running = false;
+  s_playhead = -1;
+  // live patch snapshot: offsets zeroed; types/glide/fine/FX come from
+  // pattern 0's defaults through the push below
+  for (int o = 0; o < kOscCount; o++) synth_set_osc_offset(o, 0);
+  seq_apply_current_settings();
+  return ok;
+}
 
 bool seq_nvs_save() {
   Preferences prefs;
@@ -660,6 +975,7 @@ bool seq_nvs_save() {
   for (int o = 0; o < kOscCount; o++) {
     cfg.osc_type[o] = (uint8_t)synth_osc_type(o);
     cfg.osc_offset[o] = synth_osc_offset(o);
+    cfg.osc_fine[o] = synth_osc_fine(o);
   }
   cfg.glide_ms = synth_glide_ms();
   cfg.octaver = synth_octaver();
@@ -684,52 +1000,148 @@ bool seq_nvs_load() {
   if (!prefs.begin("cardsynth", true)) return false;
 
   int loaded = 0;
-  // bank blob first (50 patterns in one putBytes); legacy saves fall back
-  // to the per-pattern pat0..pat9 blobs
+  bool seed_settings = false;   // patterns lack scale/tempo/fine/FX
+  bool seed_patch    = false;   // patterns lack osc types/glide
+  static PatternLegacy  s_legacy_bank[kPatternCount];   // migration scratch
+  static PatternPhase19 s_bank19[kPatternCount];
+
+  // bank blob, three record formats (fields are only ever appended, so a
+  // tier is read field-by-field and its missing tail defaults / seeds):
+  //   64 B — current   (per-pattern settings AND types/glide)
+  //   60 B — Phase 19  (per-pattern settings, global types/glide)
+  //   52 B — 1.0       (offsets/mute/root only)
   size_t nb = prefs.getBytes("bank", s_patterns, sizeof(s_patterns));
   if (nb == sizeof(s_patterns)) {
     loaded = kPatternCount;
-    for (int i = 0; i < kPatternCount; i++) shadow_sync(i);
+  } else if (prefs.getBytes("bank", s_bank19, sizeof(s_bank19)) ==
+             sizeof(s_bank19)) {
+    for (int i = 0; i < kPatternCount; i++) {
+      Pattern &p = s_patterns[i];
+      const PatternPhase19 &q = s_bank19[i];
+      memcpy(p.offsets, q.offsets, sizeof(p.offsets));
+      p.mute = q.mute;
+      p.root = q.root;
+      p.scale = q.scale;
+      memcpy(p.fine, q.fine, sizeof(p.fine));
+      p.octaver = q.octaver;
+      p.crush_bits = q.crush_bits;
+      p.crush_hold = q.crush_hold;
+      p.bpm_x10 = q.bpm_x10;
+      for (int o = 0; o < kOscCount; o++) p.osc_type[o] = 0;   // seeded below
+      p.glide = 0;
+    }
+    loaded = kPatternCount;
+    seed_patch = true;
+    Serial.println("[nvs] Phase 19 bank migrated (per-pattern types/glide added)");
+  } else if (prefs.getBytes("bank", s_legacy_bank, sizeof(s_legacy_bank)) ==
+             sizeof(s_legacy_bank)) {
+    for (int i = 0; i < kPatternCount; i++) {
+      const PatternLegacy &L = s_legacy_bank[i];
+      memcpy(s_patterns[i].offsets, L.offsets, sizeof(L.offsets));
+      s_patterns[i].mute = L.mute;
+      s_patterns[i].root = L.root;
+      pattern_defaults(s_patterns[i]);
+    }
+    loaded = kPatternCount;
+    seed_settings = true;
+    seed_patch = true;
+    Serial.println("[nvs] 1.0 pattern bank migrated "
+                   "(per-pattern scale/tempo/fine/FX/types/glide added)");
   } else {
+    // pre-bank format: per-pattern pat0..pat9 blobs (52-byte records)
     for (int i = 0; i < 10; i++) {
-      Pattern p;
-      size_t n = prefs.getBytes(("pat" + String(i)).c_str(), &p, sizeof(Pattern));
-      if (n == sizeof(Pattern)) {
-        s_patterns[i] = p;
-        shadow_sync(i);
+      PatternLegacy L;
+      size_t nl = prefs.getBytes(("pat" + String(i)).c_str(), &L,
+                                 sizeof(PatternLegacy));
+      if (nl == sizeof(PatternLegacy)) {
+        memcpy(s_patterns[i].offsets, L.offsets, sizeof(L.offsets));
+        s_patterns[i].mute = L.mute;
+        s_patterns[i].root = L.root;
+        pattern_defaults(s_patterns[i]);
         loaded++;
       }
     }
     s_nvs_legacy = loaded > 0;
-    if (s_nvs_legacy) Serial.println("[nvs] legacy patN blobs loaded");
+    if (s_nvs_legacy) {
+      seed_settings = true;
+      seed_patch = true;
+      Serial.println("[nvs] legacy patN blobs loaded");
+    }
   }
 
-  SavedConfig cfg;
+  SavedConfig cfg = {};   // zero-init: a CSY6 tail (former pad) reads as 0 cents
   size_t n = prefs.getBytes("cfg", &cfg, sizeof(cfg));
-  const bool have_cfg = (n == sizeof(cfg)) && (cfg.magic == kCfgMagic);
+  const bool have_cfg = (n == sizeof(cfg)) &&
+                        (cfg.magic == kCfgMagic || cfg.magic == kCfgMagic6);
   if (!have_cfg && n > 0)
-    Serial.println("[nvs] old-format config ignored (CSY5) - song/patch/FX at defaults this boot");
+    Serial.println("[nvs] old-format config ignored (CSY5 or older) - song/patch/FX at defaults this boot");
+  else if (have_cfg && cfg.magic == kCfgMagic6)
+    Serial.println("[nvs] CSY6 config loaded (fine-tune defaults to 0 cents)");
   prefs.end();
 
   if (have_cfg) {
-    seq_set_bpm(cfg.bpm);
-    seq_set_scale(cfg.scale);
+    // The config's osc_type/glide/bpm/scale/FX fields are now only the
+    // SEED for legacy banks (below); seq_set_* are per-pattern setters,
+    // and the per-pattern values (bank or seed) win at the apply below.
+    // The live osc OFFSET stays a global-patch snapshot (offsets are
+    // per-step per-pattern anyway).
     for (int o = 0; o < kOscCount; o++) {
       synth_set_osc_type(o, (OscType)cfg.osc_type[o]);
       synth_set_osc_offset(o, cfg.osc_offset[o]);
+      if (cfg.magic == kCfgMagic)              // CSY6 tail is pad, not data
+        synth_set_osc_fine(o, cfg.osc_fine[o]);
     }
     synth_set_glide_ms(cfg.glide_ms);
-    // old saves stored the +1/+2 bitmask (0..3); the octaver is now
-    // per-osc +1 only — clamp 2/3 down to on
-    int oct = cfg.octaver;
-    if (oct < 0) oct = 0;
-    if (oct > 1) oct = 1;
-    synth_set_octaver(oct);
-    synth_set_crush_bits(cfg.crush_bits);
-    synth_set_crush_hold(cfg.crush_hold);
     for (int i = 0; i < kSongSlots; i++) s_song[i] = cfg.song[i];
     s_song_loop = cfg.song_loop != 0;
   }
+
+  // seed the missing per-pattern fields of legacy (or absent) banks from
+  // the config — the user's last global settings become every pattern's
+  // starting point, so the upgrade is invisible until a per-pattern edit
+  if (loaded == 0) { seed_settings = true; seed_patch = true; }  // config-only boot
+  if (have_cfg && (seed_settings || seed_patch)) {
+    for (int i = 0; i < kPatternCount; i++) {
+      Pattern &p = s_patterns[i];
+      if (seed_settings) {
+        float bpm = cfg.bpm;
+        if (bpm < 20.0f)  bpm = 20.0f;
+        if (bpm > 300.0f) bpm = 300.0f;
+        p.bpm_x10 = (uint16_t)(bpm * 10.0f + 0.5f);
+        int sc = cfg.scale;
+        if (sc < 0) sc = 0;
+        if (sc > 4) sc = 4;
+        p.scale = (int8_t)sc;
+        for (int o = 0; o < kOscCount; o++)
+          p.fine[o] = (cfg.magic == kCfgMagic) ? cfg.osc_fine[o] : 0;
+        int oct = cfg.octaver;   // old saves stored a +1/+2 bitmask; clamp
+        p.octaver = (oct > 0) ? 1 : 0;
+        int bits = cfg.crush_bits;
+        if (bits < 2)   bits = 2;
+        if (bits > 16)  bits = 16;
+        p.crush_bits = (uint8_t)bits;
+        int hold = cfg.crush_hold;
+        if (hold < 1)  hold = 1;
+        if (hold > 64) hold = 64;
+        p.crush_hold = (uint8_t)hold;
+      }
+      if (seed_patch) {
+        for (int o = 0; o < kOscCount; o++) {
+          const uint8_t t = cfg.osc_type[o];
+          p.osc_type[o] = (t <= (uint8_t)OscType::Sine)
+                            ? t : (uint8_t)OscType::Square;
+        }
+        float g = cfg.glide_ms;
+        if (g < 0.0f) g = 0.0f;
+        p.glide = (uint8_t)(g + 0.5f);
+      }
+    }
+  }
+
+  // shadow sync after all migration/seeding, then boot with the current
+  // pattern's own settings pushed into the engine
+  for (int i = 0; i < kPatternCount; i++) shadow_sync(i);
+  seq_apply_current_settings();
   return loaded > 0 || have_cfg;
 }
 

@@ -55,6 +55,19 @@ static void fire_current() {
   synth_seq_trigger(seq_pat_root(slot));
 }
 
+// enter a chain slot: push THAT slot's scale/tempo/fine/FX into the live
+// state and recompute this slot's step length (per-pattern settings,
+// Phase 19), then fire its first step
+static void enter_slot() {
+  const int slot = s_filled[s_pos];
+  seq_pat_push_settings(slot);
+  const float bpm = seq_pat_bpm(slot);
+  const int den = 1 << seq_pat_scale(slot);
+  s_step_len = (uint64_t)(60.0f / bpm * (4.0f / (float)den) * 44100.0f + 0.5f);
+  if (s_step_len == 0) s_step_len = 1;   // paranoia: never stall the walk
+  fire_current();
+}
+
 // called when the current step has fully rendered
 static void advance_position() {
   s_in_step = 0;
@@ -62,7 +75,7 @@ static void advance_position() {
   if (s_step < 16) { fire_current(); return; }
   s_step = 0;
   s_pos++;
-  if (s_pos < s_filled_n) { fire_current(); return; }
+  if (s_pos < s_filled_n) { enter_slot(); return; }
   // chain done: release + tail, one pass (loop flag ignored)
   synth_seq_release();
   s_tail_left = kTailSamples;
@@ -75,6 +88,8 @@ static void reset_render_state() {
   s_in_step = 0;
   s_done = 0;
   s_tail_left = 0;
+  enter_slot();   // fire slot 0 step 1 (was never fired before — the
+                  // chain's first step used to render as silence)
 }
 
 static void fail(const char *what) {
@@ -87,6 +102,7 @@ static void fail(const char *what) {
   s_phase = EX_IDLE;
   s_failed = true;
   audio_core_set_bypass(false);
+  seq_apply_current_settings();        // restore the live pattern's settings
 }
 
 // 44-byte canonical PCM WAV header (mono 16-bit 44.1 kHz)
@@ -147,6 +163,7 @@ static void finish_pass() {
     }
     s_phase = EX_IDLE;
     const uint32_t ms = millis() - s_t0;
+    seq_apply_current_settings();        // restore the live pattern's settings
     Serial.printf("[wav] export done: %s, %llu KB in %u ms, gain %.3f (verified on card)\n",
                   s_name, (unsigned long long)(s_bytes / 1024),
                   (unsigned)ms, s_gain);
@@ -169,12 +186,18 @@ bool wav_export_start(const char *name) {
   }
   if (s_filled_n == 0) { Serial.println("[wav] nothing chained"); return false; }
 
-  // step length from the current tempo + scale (one song, one tempo)
-  const float bpm = seq_bpm();
-  const int den = 1 << seq_scale();    // scale 0..4 -> 1/1..1/16
-  s_step_len = (uint64_t)(60.0f / bpm * (4.0f / (float)den) * 44100.0f + 0.5f);
-  if (s_step_len == 0) { Serial.println("[wav] bad tempo"); return false; }
-  s_total = (uint64_t)s_filled_n * 16ULL * s_step_len + kTailSamples;
+  // total length: each slot renders with ITS OWN tempo/scale (per-pattern
+  // settings), so sum the per-slot step lengths
+  s_total = kTailSamples;
+  for (int i = 0; i < s_filled_n; i++) {
+    const int slot = s_filled[i];
+    const float bpm = seq_pat_bpm(slot);
+    const int den = 1 << seq_pat_scale(slot);   // scale 0..4 -> 1/1..1/16
+    const uint64_t len =
+      (uint64_t)(60.0f / bpm * (4.0f / (float)den) * 44100.0f + 0.5f);
+    if (len == 0) { Serial.println("[wav] bad tempo"); return false; }
+    s_total += 16ULL * len;
+  }
 
   // name: sanitize the user input (alphanumeric, <= 30), empty -> GUID
   char clean[32];
@@ -212,7 +235,7 @@ bool wav_export_start(const char *name) {
   reset_render_state();
   s_phase = EX_PEAK;
   Serial.printf("[wav] export start: %d slot(s), %llu samples (%.1f s), "
-                "step %llu samples, file %s\n",
+                "first step %llu samples, file %s\n",
                 s_filled_n, (unsigned long long)s_total,
                 (float)s_total / 44100.0f, (unsigned long long)s_step_len,
                 s_name);

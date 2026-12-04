@@ -20,13 +20,20 @@ yourself.
 - **Monophonic voice** — last-note priority, legato, exponential portamento
   glide, 2 ms attack / 10 ms release de-click ramps
 - **3 oscillators per note** — square / sawtooth / pulse (PolyBLEP,
-  alias-free) / sine, each pitched −36…+36 semitones against the played note
+  alias-free) / sine, each pitched −36…+36 semitones against the played
+  note, plus ±50-cent fine-tune per oscillator (patch-level, for rich
+  unison sounds)
 - **16-step sequencer** — per step: the pitch offset of each of the 3
   oscillators (−36…+36) and a rest flag; step scale 1/1 … 1/16 (default 1/16)
 - **FX** — octaver (+1 octave, a copy of **each** of the 3 oscillators) and
   bitcrusher (bit depth 2–16 + sample-hold 1–64 samples)
-- **50 pattern slots** in flash (NVS) + patch/FX/song settings
-- **Song mode** — chain up to 32 patterns, optional loop
+- **50 pattern slots** in flash (NVS) — each carries its own root, rests,
+  step offsets, **scale, tempo, fine-tune, FX, oscillator types and
+  glide**, applied live on every pattern switch; the global config only
+  holds the live osc-offset snapshot and the song chain
+- **Song mode** — chain up to 32 patterns, optional loop; each pattern
+  keeps its own root and rests, and its own scale/tempo/FX at the chain
+  boundary
 - **USB-MIDI, both directions** — slave mode: a USB-MIDI master (RG-808,
   DAW) drives tempo and transport; master mode (`q`): CardSynth's own
   clock and transport drive a connected slave
@@ -75,8 +82,8 @@ playhead, and a VU meter.
 |---|---|
 | piano keys | play (last-note priority) |
 | <kbd>,</kbd> / <kbd>/</kbd> | octave −1 / +1 |
-| <kbd>o</kbd> | waveform of the selected oscillator |
-| <kbd>t</kbd> | glide: off / 20 / 50 / 100 / 200 ms |
+| <kbd>o</kbd> | waveform of the selected oscillator — **per pattern** |
+| <kbd>t</kbd> | glide: off / 20 / 50 / 100 / 200 ms — **per pattern** |
 | <kbd>SPACE</kbd> | master mute |
 | <kbd>1</kbd>–<kbd>5</kbd> | volume presets |
 | <kbd>TAB</kbd> | next page |
@@ -99,8 +106,8 @@ A 2×8 grid shows the pitch offsets of the **selected oscillator** at the
 | <kbd>a</kbd> | toggle **ALL** edit — the same delta applies to all 3 oscillators at the cursor step |
 | <kbd>r</kbd> | toggle **rest** at the cursor step (shown `---`) |
 | <kbd>1</kbd>–<kbd>3</kbd> | select oscillator (whose row is shown/edited) |
-| <kbd>o</kbd> | step scale 1/1 … 1/16 (default 1/16) |
-| <kbd>-</kbd> / <kbd>=</kbd> | tempo −/+ 1 BPM (with shift: ±10), 20–300 |
+| <kbd>o</kbd> | step scale 1/1 … 1/16 (default 1/16) — **per pattern** |
+| <kbd>-</kbd> / <kbd>=</kbd> | tempo −/+ 1 BPM (with shift: ±10), 20–300 — **per pattern** |
 | <kbd>[</kbd> / <kbd>]</kbd> | select pattern 1–50 |
 | <kbd>p</kbd> + two digits | jump straight to a pattern (`p 1 2` → pattern 12; 3 s timeout) |
 | <kbd>w</kbd> | save everything to flash (header flashes **SAVED**) |
@@ -117,8 +124,9 @@ sequencer sound; a held key still sounds through it.
 | <kbd>1</kbd>–<kbd>3</kbd> | select oscillator |
 | <kbd>;</kbd> / <kbd>.</kbd> | offset −1 / +1 semitone |
 | <kbd>,</kbd> / <kbd>/</kbd> | offset −12 / +12 |
-| <kbd>o</kbd> | waveform of the selected oscillator |
-| <kbd>t</kbd> | glide time |
+| <kbd>f</kbd> | fine mode (`FIN` in the header): <kbd>;</kbd>/<kbd>.</kbd> = ±10 cents, shift = ±1 cent; range ±50 cents per oscillator — **per pattern** (unison-detune thickness) |
+| <kbd>o</kbd> | waveform of the selected oscillator — **per pattern** |
+| <kbd>t</kbd> | glide time — **per pattern** |
 
 All edits apply to the sounding note immediately.
 
@@ -130,7 +138,9 @@ All edits apply to the sounding note immediately.
 | <kbd>;</kbd> / <kbd>.</kbd> | bitcrusher depth ±1 bit (shift ±4); 16 = clean |
 | <kbd>,</kbd> / <kbd>/</kbd> | sample-hold ±1 (shift ±8); 1 = off |
 
-Inactive FX show dimmed.
+Inactive FX show dimmed. FX is **per pattern**: editing writes the current
+pattern's settings, and a pattern switch (or a song-chain boundary) brings
+that pattern's FX with it.
 
 ### SONG — pattern chains
 
@@ -145,6 +155,7 @@ order, skipping empty slots. Each pattern keeps its own root and rests.
 | <kbd>o</kbd> | loop on/off (off = stop at the end of the chain) |
 | <kbd>w</kbd> | save everything to flash |
 | <kbd>e</kbd> | export the song to a WAV file on the card |
+| <kbd>n</kbd> | **new project** — yellow-<kbd>!</kbd> warning screen; <kbd>ENTER</kbd> erases all 50 patterns + the song + config **from flash** (factory settings back; the SD card is untouched), <kbd>`</kbd>/<kbd>ESC</kbd> cancels |
 
 While the song runs, the pattern selection on the SEQ page follows
 playback — editing edits what you hear.
@@ -159,8 +170,9 @@ Pressing <kbd>e</kbd> opens a **name entry** screen: type a file name
 - the <kbd>`</kbd> key (top-left; plain or fn+ESC) cancels
 
 The song renders offline through the real engine (same voice, step logic
-and FX as playback — including the bitcrusher and octaver) and writes a
-normalized mono 16-bit 44.1 kHz WAV to `/card-synth/`: the peak of the
+and FX as playback — including the bitcrusher and octaver), and every
+chain slot runs with **its own tempo, scale, fine-tune and FX**. It writes
+a normalized mono 16-bit 44.1 kHz WAV to `/card-synth/`: the peak of the
 whole song lands at full scale (+0 dB). The screen shows progress in two
 passes — `pass 1/2: peak scan` (nothing written yet, fast), then
 `pass 2/2: writing` (the MB counter moves here). <kbd>`</kbd> aborts (no
@@ -170,25 +182,38 @@ the same name.
 
 ### SD — files on the card
 
-A new page in the TAB cycle: import/export through the microSD slot as
-human-editable JSON.
+The SD page in the TAB cycle is a **named file browser**: everything under
+`/card-synth/patterns/` (pattern files) and `/card-synth/songs/` (song
+bundles), listed with sizes in one scrolling list with section headers.
 
 | Key | Action |
 |---|---|
-| <kbd>;</kbd> / <kbd>.</kbd> (up/down) | move the cursor: `song`, `fx`, `p01`…`p50` |
-| <kbd>,</kbd> / <kbd>/</kbd> (left/right) | scroll by 8 rows |
+| <kbd>;</kbd> / <kbd>.</kbd> (up/down) | move the cursor (wraps across both sections) |
+| <kbd>,</kbd> / <kbd>/</kbd> (left/right) | scroll by 8 files |
 | <kbd>ENTER</kbd> | **load** the selected file into the synth |
-| <kbd>w</kbd> | **save** the selected resource to the card |
+| <kbd>w</kbd> | **save the current pattern** under a new name (name entry screen) |
+| <kbd>s</kbd> | **save the current song chain** as a self-contained bundle under a new name |
 | <kbd>u</kbd> | **USB drive mode** — the card mounts on the PC |
 
-- `song` = the 32-slot chain + loop flag → `/card-synth/song.json`
-- `fx` = octaver + bitcrusher → `/card-synth/fx.json`
-- `pNN` = pattern slot NN (steps, rests, root) →
-  `/card-synth/patterns/pNN.json`; **the file name is the slot** — loading
-  `p07` fills slot 7 (and selects it), saving exports the slot 7 data.
-- Pattern files carry a `meta` block (oscillator types, glide) for
-  reference; import applies only the pattern itself.
-- The header flashes `SAVED` / `LOADED` / `FAILED`; no card shows `no card`.
+**Pattern files** (`patterns/<name>.json`, JSON v2) hold everything one
+pattern needs: root, rests, step offsets **plus the per-pattern settings**
+(scale, tempo, fine-tune, FX, oscillator types, glide). Loading a pattern
+fills the **currently selected pattern** with all of it. Older 1.0-era
+files (steps/root/rests only) still load — pattern-only.
+
+**Song bundles** (`songs/<name>.json`) are **self-contained**: the 32-slot
+chain + loop flag, and a full copy of every referenced pattern (deduped —
+a slot used twice is stored once). A bundle depends on nothing external:
+copy it to another card and it plays identically. Loading a bundle
+restores the bundled patterns into their recorded slot numbers
+(overwriting what is there) and loads the chain.
+
+Saving: <kbd>w</kbd> saves the **current pattern** and <kbd>s</kbd> saves
+the **current song chain as a bundle** — both open the name-entry screen
+(alphanumeric, up to 30 characters, DEL erases, <kbd>`</kbd>/fn+esc
+cancels). A blank name falls back to `pattern_<GUID>.json` (pattern) or
+`songproject_<GUID>.json` (song bundle). The header
+flashes `SAVED` / `LOADED` / `FAILED`; no card shows `no card`.
 
 **USB drive mode** (`u` on the SD page): the Cardputer presents the whole
 card to the PC as a removable drive over the same USB-C cable — no card
@@ -270,12 +295,14 @@ for regression checks without hardware.
 
 ## Saving
 
-<kbd>w</kbd> (SEQ or SONG page) writes **all 50 patterns** (offsets, rests,
-roots) plus tempo, scale, oscillator types/offsets, glide, FX settings and
-the song chain to flash — as one bank blob. The header flashes **SAVED**.
-Saving is manual to spare the flash; everything loads automatically at boot.
-(Saves from the 10-pattern era load once from their per-pattern blobs and
-convert on the next save.)
+<kbd>w</kbd> (SEQ or SONG page) writes **all 50 patterns** — offsets,
+rests, roots, plus each pattern's **scale, tempo, fine-tune, FX,
+oscillator types and glide** — plus the song chain to flash — as one
+bank blob. The header flashes **SAVED**.
+Saving is manual to spare the flash; everything loads automatically at
+boot. (Saves from the 10-pattern era load once from their per-pattern
+blobs and convert on the next save; 1.0-era banks migrate the same way,
+with the per-pattern settings seeded from the user's last global values.)
 
 ---
 

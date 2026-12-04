@@ -36,6 +36,7 @@ static int     s_stack_len = 0;
 
 static OscType s_osc_type[kOscCount]   = { OscType::Square, OscType::Square, OscType::Square };
 static int8_t  s_osc_offset[kOscCount] = { 0, 0, 0 };
+static int8_t  s_osc_fine[kOscCount]   = { 0, 0, 0 };   // cents, -50..+50
 static float   s_glide_ms              = 0.0f;
 
 // FX state
@@ -63,6 +64,7 @@ void synth_init() {
   for (int i = 0; i < kOscCount; i++) {
     s_osc_type[i]   = OscType::Square;
     s_osc_offset[i] = 0;
+    s_osc_fine[i]   = 0;
   }
   s_glide_ms = 0.0f;
   s_octaver_mode = 0;
@@ -73,24 +75,29 @@ void synth_init() {
 }
 
 // ------------------------------------------------------------------
-// per-osc destination increments for the current target note
+// per-osc destination increments for the current target note. Fine-tune
+// (patch-level cents) folds into the effective note as a fraction of a
+// semitone — the octaver layers inherit it, glide and the sequencer are
+// untouched (no per-sample cost).
 static void voice_update_targets() {
   const float sr = (float)kSampleRate;
   for (int o = 0; o < kOscCount; o++) {
-    int eff = (int)s_voice.note + (int)s_osc_offset[o];
-    if (eff < 0)   eff = 0;      // clamp below the audible MIDI range
-    if (eff > 127) eff = 127;
-    s_voice.target_inc[o] = midi_to_freq((float)eff) / sr;
+    float eff = (float)s_voice.note + (float)s_osc_offset[o]
+              + (float)s_osc_fine[o] / 100.0f;
+    if (eff < 0.0f)   eff = 0.0f;      // clamp below the audible MIDI range
+    if (eff > 127.0f) eff = 127.0f;
+    s_voice.target_inc[o] = midi_to_freq(eff) / sr;
   }
   // octaver layers: one copy per oscillator, one octave above it — with
   // per-osc offsets sequenced the layers follow the chord, not the base
   // note (C4+E4+G4 -> also C5+E5+G5)
   for (int o = 0; o < kOscCount; o++) {
     if (s_octaver_mode) {
-      int eff = (int)s_voice.note + (int)s_osc_offset[o] + 12;
-      if (eff < 0)   eff = 0;
-      if (eff > 127) eff = 127;
-      s_voice.layer_target[o] = midi_to_freq((float)eff) / sr;
+      float eff = (float)s_voice.note + (float)s_osc_offset[o]
+                + (float)s_osc_fine[o] / 100.0f + 12.0f;
+      if (eff < 0.0f)   eff = 0.0f;
+      if (eff > 127.0f) eff = 127.0f;
+      s_voice.layer_target[o] = midi_to_freq(eff) / sr;
     } else {
       s_voice.layer_target[o] = 0.0f;
     }
@@ -203,6 +210,16 @@ void synth_set_osc_offset(int osc, int8_t semitones) {
   voice_update_targets();
 }
 
+void synth_set_osc_fine(int osc, int8_t cents) {
+  if (osc < 0 || osc >= kOscCount) return;
+  if (cents < kFineMin) cents = kFineMin;
+  if (cents > kFineMax) cents = kFineMax;
+  if (s_osc_fine[osc] == cents) return;
+  s_osc_fine[osc] = cents;
+  // live edit: retune the sounding note immediately
+  voice_update_targets();
+}
+
 void synth_set_glide_ms(float ms) { s_glide_ms = ms > 0.0f ? ms : 0.0f; }
 
 // ------------------------------------------------------------------
@@ -240,6 +257,9 @@ OscType synth_osc_type(int osc) {
 }
 int8_t synth_osc_offset(int osc) {
   return (osc >= 0 && osc < kOscCount) ? s_osc_offset[osc] : (int8_t)0;
+}
+int8_t synth_osc_fine(int osc) {
+  return (osc >= 0 && osc < kOscCount) ? s_osc_fine[osc] : (int8_t)0;
 }
 float synth_glide_ms() { return s_glide_ms; }
 

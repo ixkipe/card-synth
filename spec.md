@@ -4,16 +4,21 @@
 CardSynth is a simple, monophonic synthesizer for Cardputer ADV.
 
 ## Features
-- oscillator types: square, sawtooth, pulse, sine
+- oscillator types: square, sawtooth, pulse, sine — per pattern
 - 3 oscillators running simultaneously
   - each one can be pitched -36/+36 semitones max (to build chords and other intervals)
   - pitch of each oscillator can be sequenced, e.g. step 1 - +3 semitones, step 2 - +5 semitones etc.
 - 16-step sequencer
-  - supported pattern scales: 1/1, 1/2, 1/4, 1/8, 1/16 (default)
-- glide (portamento)
+  - supported pattern scales: 1/1, 1/2, 1/4, 1/8, 1/16 (default) — per pattern
+  - tempo 20..300 BPM — per pattern (a song chain runs each pattern at
+    its own tempo)
+- glide (portamento) — per pattern
+- per-oscillator fine-tune, ±50 cents — per pattern (unison-detune
+  thickness survives pattern switches)
 - FX
   - bitcrusher
   - octaver, +1 octave applied to all 3 oscillators (to build even bigger chords)
+  - FX settings are per pattern
 - save patterns up to 50
 - chain up to 32 patterns in song mode, song loop support
 - USB-MIDI sync via USB-C, both directions (verified against the RG-808):

@@ -1,28 +1,40 @@
 #pragma once
-// CardSynth SD import/export: hand-rolled JSON round-trips for patterns,
-// the song chain and the FX settings. Human-editable on a PC; sizes are
-// tiny (a pattern is ~400 bytes), so no JSON library dependency.
+// CardSynth SD import/export (Phase 18): hand-rolled JSON round-trips of
+// NAMED pattern files and NAMED self-contained song bundles.
+// Human-editable on a PC; no JSON library dependency.
 //
 // File layout on the card:
-//   /card-synth/song.json          — the 32-slot chain + loop flag
-//   /card-synth/fx.json            — octaver + bitcrusher
-//   /card-synth/patterns/pNN.json  — pattern slot NN (file name = slot)
+//   /card-synth/patterns/<name>.json — JSON v2 pattern: steps/rests/root
+//                                      + a "settings" block with all the
+//                                      per-pattern values (scale, bpm,
+//                                      fine, FX, osc types, glide).
+//                                      v1 files (steps/root/rests only)
+//                                      still import, pattern-only.
+//   /card-synth/songs/<name>.json    — self-contained song bundle: the
+//                                      32-slot chain + loop + FULL v2
+//                                      pattern data for every referenced
+//                                      slot (deduped). Depends on
+//                                      nothing external.
 //
-// A pattern file carries a "meta" block (osc types, glide) for reference
-// on the PC, but import applies ONLY the pattern itself (steps, rests,
-// root) — the patch stays untouched.
+// Import semantics:
+//   pattern -> loads into the CURRENT pattern (settings included)
+//   bundle  -> restores the bundled patterns into their recorded slot
+//              numbers (overwriting what is there) and loads the chain.
 
 #include <stdint.h>
 
 namespace cardsynth {
 
-bool sdf_export_pattern(int slot);   // slot 0..49 -> patterns/pNN.json
-bool sdf_import_pattern(int slot);   // patterns/pNN.json -> slot
-bool sdf_export_song();
-bool sdf_import_song();
-bool sdf_export_fx();
-bool sdf_import_fx();
+// directory listing (one flat list of file names incl. ".json")
+struct SdFileEntry {
+  char name[40];   // file name incl. ".json" (30-char name + ext)
+  int  size;       // bytes, -1 unknown
+};
+int sdf_scan_dir(const char *sub, SdFileEntry *out, int max);
 
-int  sdf_file_size(const char *path);  // -1 = missing, else bytes (mounts)
+bool sdf_export_pattern_named(const char *name);  // current pattern
+bool sdf_import_pattern_named(const char *name);  // -> current pattern
+bool sdf_export_song_named(const char *name);     // chain as bundle
+bool sdf_import_song_named(const char *name);     // -> slots + chain
 
 } // namespace cardsynth

@@ -1,11 +1,14 @@
 #pragma once
 // CardSynth sequencer: 16-step patterns, each step holding the 3
 // per-osc semitone offsets (the mono voice's root comes from a held key
-// or the per-pattern root). Step scale 1/1 .. 1/16, internal BPM clock.
-// The clock source is deliberately isolated in seq_tick(): Phase 7's
-// MIDI slave only has to re-anchor that call.
+// or the per-pattern root). Step scale, tempo, fine-tune, FX, osc types
+// and glide are per-pattern (Phase 19). The clock source is deliberately
+// isolated in seq_tick(): Phase 7's MIDI slave only has to re-anchor that
+// call.
 // Persistence (50 slots -> NVS bank blob) on an explicit user save;
 // patterns are RAM otherwise.
+
+#include "synth_engine.h"   // OscType (per-pattern osc types)
 
 #include <stdint.h>
 
@@ -35,15 +38,36 @@ bool seq_user_song_run(bool run);    // SONG page (false = nothing chained)
 bool  seq_master_transport_running();   // internal transport active
 float seq_internal_bpm();
 
-void seq_set_bpm(float bpm);         // clamped 20..300
+void seq_set_bpm(float bpm);         // clamped 20..300; writes the CURRENT
+                                     // pattern's tempo (per-pattern)
 float seq_bpm();
 
-void seq_set_pattern(int index);     // 0..9: select + edit target
+void seq_set_pattern(int index);     // 0..49: select + edit target; also
+                                     // applies the pattern's own settings
 int  seq_pattern();
 
-void seq_set_scale(int index);       // 0..4 -> 1/1 1/2 1/4 1/8 1/16
+void seq_set_scale(int index);       // 0..4 -> 1/1 1/2 1/4 1/8 1/16;
+                                     // writes the CURRENT pattern (per-pattern)
 int  seq_scale();
 const char *seq_scale_name(int index);
+
+// per-pattern settings: scale, tempo, fine-tune and FX live in each
+// pattern and apply live when the pattern is selected (song chains change
+// them at every pattern boundary). The FX/fine setters write the current
+// pattern AND push to the engine — the UI routes through these, never
+// through the synth setters directly.
+void seq_set_fine(int osc, int8_t cents);          // -50..+50, current pattern
+void seq_set_osc_type(int osc, OscType type);      // current pattern
+void seq_set_glide_ms(float ms);                   // current pattern (ms)
+void seq_fx_set_octaver(int mode);                 // 0 off, 1 = +1
+void seq_fx_set_crush_bits(int bits);              // 2..16 (16 = clean)
+void seq_fx_set_crush_hold(int hold);              // 1..64 samples (1 = off)
+void seq_apply_current_settings();   // push current pattern's settings to
+                                     // the engine/caches (SD import, boot)
+void seq_pat_push_settings(int slot);// push a slot's settings WITHOUT
+                                     // switching (WAV export walks slots)
+float seq_pat_bpm(int slot);         // per-slot tempo (WAV export)
+int   seq_pat_scale(int slot);       // per-slot scale (WAV export)
 
 void seq_set_step_offset(int step, int osc, int8_t semitones); // -36..+36
 int8_t seq_step_offset(int step, int osc);
@@ -57,6 +81,23 @@ uint8_t seq_pat_root(int slot);
 void    seq_pat_set_step_offset(int slot, int step, int osc, int8_t v);
 void    seq_pat_set_step_mute(int slot, int step, bool muted);
 void    seq_pat_set_root(int slot, uint8_t note);
+
+// per-slot settings accessors (SD named-pattern import / song-bundle
+// restore). Each setter clamps and refreshes the tamper shadow; a write
+// to the CURRENT pattern does not re-push — the caller decides
+// (call seq_apply_current_settings() after importing into it).
+void seq_pat_set_scale(int slot, int index);
+void seq_pat_set_bpm(int slot, float bpm);
+void seq_pat_set_fine(int slot, int osc, int8_t cents);
+void seq_pat_set_fx(int slot, int octaver, int bits, int hold);
+void seq_pat_set_osc_type(int slot, int osc, int type);
+void seq_pat_set_glide(int slot, uint8_t ms);
+int8_t seq_pat_fine(int slot, int osc);
+int   seq_pat_octaver(int slot);
+int   seq_pat_crush_bits(int slot);
+int   seq_pat_crush_hold(int slot);
+int   seq_pat_osc_type(int slot, int osc);
+int   seq_pat_glide(int slot);
 
 void seq_toggle_mute(int step);      // rest: step makes no sound
 void seq_set_mute(int step, bool muted);
@@ -79,8 +120,10 @@ bool seq_song_run(bool run);         // true = start (needs a filled slot)
 bool seq_song_playing();
 int  seq_song_pos();                 // current slot, -1 idle
 
-// persistence: 10 patterns + patch/FX config + song in NVS
+// persistence: 50 patterns (incl. per-pattern scale/tempo/fine/FX) in one
+// NVS bank blob + config + song in NVS
 bool seq_nvs_save();                 // explicit user save ('w')
 bool seq_nvs_load();                 // call once at boot; false if empty
+bool seq_wipe_project();             // "new project": erase flash + reset
 
 } // namespace cardsynth

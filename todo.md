@@ -23,6 +23,9 @@ USB-MIDI sync development is currently paused because of a hardware block. The d
 
 ## Version 1.1 (2026-12-04, planned — see PLAN.md Phases 16-18)
 - sine waveform (4th type in the `o` cycle)
-- per-oscillator pitch fine-tuning, ±50 cents, patch-level (rich unison sounds)
-- multiple named songs on the SD card as self-contained bundles
-  (chain + loop + all referenced patterns in one JSON)
+- per-oscillator pitch fine-tuning, ±50 cents (rich unison sounds)
+- per-pattern scale / tempo / fine-tune / FX / osc types / glide (Phase 19)
+- multiple named songs on the SD card as self-contained bundles;
+  named pattern files; fx.json/song.json retired (Phase 18)
+- "new project": erase all patterns + song from flash, factory settings
+  back, yellow-! warning + confirmation (`n` on the SONG page)

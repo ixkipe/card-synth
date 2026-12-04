@@ -16,6 +16,8 @@ enum class OscType : uint8_t { Square = 0, Saw = 1, Pulse = 2, Sine = 3 };
 constexpr int kOscCount  = 3;
 constexpr int kOffsetMin = -36;
 constexpr int kOffsetMax = +36;
+constexpr int kFineMin   = -50;   // cents
+constexpr int kFineMax   = +50;
 
 void synth_init();
 
@@ -26,14 +28,17 @@ void synth_note_on(uint8_t midi_note);
 void synth_note_off(uint8_t midi_note);
 void synth_all_notes_off();
 
-// patch parameters: per-osc type + semitone offset, global glide.
-// Offsets and types apply to the sounding note immediately (live edit).
+// patch parameters: per-osc type + semitone offset + cents fine-tune
+// (-50..+50, patch-level — for unison-detune thickness), global glide.
+// Offsets, fine and types apply to the sounding note immediately (live edit).
 void synth_set_osc_type(int osc, OscType type);
 void synth_set_osc_offset(int osc, int8_t semitones);
+void synth_set_osc_fine(int osc, int8_t cents);
 void synth_set_glide_ms(float ms);
 
 OscType synth_osc_type(int osc);
 int8_t  synth_osc_offset(int osc);
+int8_t  synth_osc_fine(int osc);
 float   synth_glide_ms();
 
 // note-stack state (for the UI / heartbeat)
