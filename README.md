@@ -1,6 +1,6 @@
 # CardSynth
 
-**Version 1.0**
+**Version 1.1**
 
 A monophonic synthesizer with a built-in 16-step sequencer for the
 [M5Stack Cardputer ADV](https://shop.m5stack.com/). One key press gives you
@@ -14,6 +14,21 @@ yourself.
 > Library patches: `PATCHES.md`
 
 ---
+
+## What's new in 1.1
+
+- **Sine waveform** — the 4th type in the `o` cycle (PLAY/PATCH)
+- **OSC fine-tune** — ±50 cents per oscillator (`f` on the PATCH page)
+- **Per-pattern sound** — scale, tempo, fine-tune, FX, oscillator types
+  and glide all live in each pattern; switching patterns (or crossing a
+  song-chain boundary) brings that pattern's whole sound with it
+- **SD, re-imagined** — named pattern files (JSON v2, every per-pattern
+  setting included) and named **self-contained song bundles** (a song +
+  every referenced pattern in one file, shareable as-is). `w` saves the
+  current pattern, `s` the song; `fx.json`/`song.json` are gone
+- **New project** — `n` on the SONG page erases all patterns + song
+  from flash and resets factory settings (big yellow-! confirmation; the
+  SD card is untouched)
 
 ## Features
 

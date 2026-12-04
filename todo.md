@@ -21,7 +21,7 @@ Cardputer ADV has SD card support, with that in mind it should be used to store 
 ## MIDI Sync
 USB-MIDI sync development is currently paused because of a hardware block. The development will resume once all necessary hardware has been purchased.
 
-## Version 1.1 (2026-12-04, planned — see PLAN.md Phases 16-18)
+## Version 1.1 (2026-12-04, implemented — see PLAN.md Phases 16-20)
 - sine waveform (4th type in the `o` cycle)
 - per-oscillator pitch fine-tuning, ±50 cents (rich unison sounds)
 - per-pattern scale / tempo / fine-tune / FX / osc types / glide (Phase 19)

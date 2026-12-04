@@ -161,6 +161,10 @@ enum Page : uint8_t {
   PAGE_SONG = 4, PAGE_SD = 5,
 };
 static uint8_t s_page = PAGE_PLAY;
+
+// firmware version (boot banner + PLAY page header)
+static constexpr const char *kVersion = "1.1";
+
 static int    s_sel_osc = 0;         // selected oscillator (0..2)
 static bool   s_fine_mode = false;   // PATCH: fine-mode (cents editing) on
 static int    s_sel_step = 0;        // SEQ: cursor step (0..15)
@@ -226,7 +230,7 @@ void setup() {
   M5.Display.fillScreen(TFT_BLACK);
 
   M5.Display.setTextColor(TFT_GREENYELLOW, TFT_BLACK);
-  M5.Display.println("== CardSynth Phase 3: sequencer ==");
+  M5.Display.printf("== CardSynth v%s ==\n", kVersion);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
 
   // replay a watchdog dump saved before the previous reboot, then clear it
@@ -993,7 +997,7 @@ static void draw_play_static() {
 
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
   M5.Display.setCursor(4, 4);
-  M5.Display.print("CardSynth");
+  M5.Display.printf("CardSynth %s", kVersion);
 
   M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
   M5.Display.setCursor(0, 124);

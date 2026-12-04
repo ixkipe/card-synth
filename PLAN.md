@@ -577,5 +577,18 @@ flash project state (NVS namespace cleared, all 50 patterns + song +
 config back to factory, SD untouched) with ERASED flashed on the header
 (header label generalized). User placed the key on the SONG page rather
 than SD. Compile verified; awaiting flash + on-device wipe test.
+2026-12-04: **1.1 feature-complete** (Phases 16-20 all implemented and
+flashed; SD navigation bug reported by the user fixed same day). Open
+on-device checks before tagging the release: SD round trip on the real
+card (pattern + bundle save/load, v1 import, USB-drive transfer),
+new-project wipe test (serial `[nvs] project wiped from flash`, reboot
+to factory, SD intact), sine heartbeat CPU check, CSY6→CSY7 bank
+migration log, unison-beat listen test.
+2026-12-04: **Version bumped to 1.1** (user go): README header + a
+"What's new in 1.1" section; the firmware now carries its version —
+boot banner `== CardSynth v1.1 ==` (replacing the stale "Phase 3"
+banner) and `CardSynth 1.1` on the PLAY page header, both from one
+`kVersion` constant. Compile verified; **flashed** — the release build
+is on the device.
 Remaining: on-device round trip (save/reload a pattern, bundle
 export/import, v1 file import, USB-drive transfer).
