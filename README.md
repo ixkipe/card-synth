@@ -20,7 +20,7 @@ yourself.
 - **Monophonic voice** — last-note priority, legato, exponential portamento
   glide, 2 ms attack / 10 ms release de-click ramps
 - **3 oscillators per note** — square / sawtooth / pulse (PolyBLEP,
-  alias-free), each pitched −36…+36 semitones against the played note
+  alias-free) / sine, each pitched −36…+36 semitones against the played note
 - **16-step sequencer** — per step: the pitch offset of each of the 3
   oscillators (−36…+36) and a rest flag; step scale 1/1 … 1/16 (default 1/16)
 - **FX** — octaver (+1 octave, a copy of **each** of the 3 oscillators) and

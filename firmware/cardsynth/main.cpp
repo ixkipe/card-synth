@@ -115,8 +115,8 @@ static const KeyMap kKeyMap[] = {
 };
 static constexpr int kKeyMapCount = sizeof(kKeyMap) / sizeof(kKeyMap[0]);
 
-static const char *kOscShort[3] = { "sq", "saw", "pul" };
-static const char *kOscNames[3] = { "square", "saw", "pulse" };
+static const char *kOscShort[4] = { "sq", "saw", "pul", "sin" };
+static const char *kOscNames[4] = { "square", "saw", "pulse", "sine" };
 
 static int    s_octave = 60;         // root MIDI note of the lowest white key
 // held-state per kKeyMap entry, indexed by i (NOT by the ASCII char: the
@@ -412,7 +412,7 @@ static void cycle_glide() {
 }
 
 static void cycle_osc_type() {
-  int t = ((int)synth_osc_type(s_sel_osc) + 1) % 3;
+  int t = ((int)synth_osc_type(s_sel_osc) + 1) % 4;
   synth_set_osc_type(s_sel_osc, (OscType)t);
   if (s_page == PAGE_PLAY) s_play_dirty = true;   // osc chip content
   else s_patch_dirty = true;

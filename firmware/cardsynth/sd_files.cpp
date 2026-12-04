@@ -108,7 +108,7 @@ bool sdf_export_pattern(int slot) {
     f.printf("]%s\n", s < kStepCount - 1 ? "," : "");
   }
   // meta: written for reference on the PC, ignored on import
-  static const char *kOscName[3] = { "square", "saw", "pulse" };
+  static const char *kOscName[4] = { "square", "saw", "pulse", "sine" };
   f.print("],\n\"meta\":{\"osc\":[");
   for (int o = 0; o < kOscCount; o++)
     f.printf("%s\"%s\"", o ? "," : "", kOscName[(int)synth_osc_type(o)]);

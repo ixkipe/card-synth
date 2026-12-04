@@ -189,7 +189,7 @@ void synth_voice_reset() {
 // ------------------------------------------------------------------
 void synth_set_osc_type(int osc, OscType type) {
   if (osc < 0 || osc >= kOscCount) return;
-  if ((int)type > (int)OscType::Pulse) return;
+  if ((int)type > (int)OscType::Sine) return;
   s_osc_type[osc] = type;
 }
 
@@ -304,6 +304,14 @@ static inline float pulse_sample(float phase, float duty, float dt) {
   return 0.5f * (saw_sample(phase, dt) - saw_sample(fmodf(phase + duty, 1.0f), dt));
 }
 
+// sine: bandlimited for free (no PolyBLEP, no aliasing). One sinf per
+// sample per oscillator; measured headroom: Phase 1 bring-up rendered a
+// sinf/sample voice at 4.1% load, so 6 sines (3 oscs + 3 octaver layers)
+// stay far under budget — re-measured in Phase 16 via heartbeat load.
+static inline float sine_sample(float phase) {
+  return sinf(phase * 6.28318530718f);   // 2*pi, phase 0..1
+}
+
 // ------------------------------------------------------------------
 void synth_render(int16_t *out, size_t frames) {
   Voice &v = s_voice;
@@ -358,7 +366,9 @@ void synth_render(int16_t *out, size_t frames) {
     for (int o = 0; o < kOscCount; o++) {
       const float dt = v.inc[o];
       float s;
-      if (s_osc_type[o] == OscType::Saw) {
+      if (s_osc_type[o] == OscType::Sine) {
+        s = sine_sample(v.phase[o]);
+      } else if (s_osc_type[o] == OscType::Saw) {
         s = saw_sample(v.phase[o], dt);
       } else {
         s = pulse_sample(v.phase[o],
@@ -378,9 +388,13 @@ void synth_render(int16_t *out, size_t frames) {
       const float dt = v.layer_inc[L];
       if (dt <= 0.0f) continue;
       const float ph = v.layer_phase[L];
-      acc += (s_osc_type[L] == OscType::Saw)
-               ? saw_sample(ph, dt)
-               : pulse_sample(ph, s_osc_type[L] == OscType::Pulse ? 0.25f : 0.5f, dt);
+      if (s_osc_type[L] == OscType::Sine) {
+        acc += sine_sample(ph);
+      } else if (s_osc_type[L] == OscType::Saw) {
+        acc += saw_sample(ph, dt);
+      } else {
+        acc += pulse_sample(ph, s_osc_type[L] == OscType::Pulse ? 0.25f : 0.5f, dt);
+      }
       v.layer_phase[L] += dt;
       if (v.layer_phase[L] >= 1.0f) v.layer_phase[L] -= 1.0f;
     }

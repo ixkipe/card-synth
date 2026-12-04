@@ -1,7 +1,8 @@
 #pragma once
 // CardSynth synth engine: MONOPHONIC voice, last-note-priority note
-// stack, three simultaneous polyBLEP oscillators (square / saw / pulse)
-// each pitched -36/+36 semitones relative to the played note, exponential
+// stack, three simultaneous oscillators — polyBLEP square / saw / pulse
+// (alias-free) plus a table-free sinf sine — each pitched -36/+36
+// semitones relative to the played note, exponential
 // portamento glide and fixed short de-click ramps. No envelope, no
 // filter, no LFO (per spec).
 
@@ -10,7 +11,7 @@
 
 namespace cardsynth {
 
-enum class OscType : uint8_t { Square = 0, Saw = 1, Pulse = 2 };
+enum class OscType : uint8_t { Square = 0, Saw = 1, Pulse = 2, Sine = 3 };
 
 constexpr int kOscCount  = 3;
 constexpr int kOffsetMin = -36;

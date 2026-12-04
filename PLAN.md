@@ -255,6 +255,81 @@ PC — make file transfer easier".
   pattern JSONs and the song copy back and forth without touching the
   hardware.
 
+## Version 1.1 (planned 2026-12-04)
+
+Three features scoped with the user (all patch-level / on-device decisions
+locked — see the Status entry at the bottom). Ordered smallest-first; each
+phase is independently shippable.
+
+### Phase 16 — Sine oscillator
+Fourth waveform, cheapest of the batch; no persistence changes.
+- [x] Engine: `OscType::Sine = 3`; render branch `sinf(2π·phase)` in both the
+      oscillator and the octaver-layer paths (no PolyBLEP needed; the
+      `dt > 0` guard stays). No gain change — sine peaks at 1.0 like the
+      others, `kOscGain` applies as-is.
+- [x] UI: `cycle_osc_type()` modulo 3 → 4; "sin"/"sine" added to
+      `kOscShort`/`kOscNames` (PLAY chip `%-3s` and PATCH page `%-6s`
+      both already fit the 3/4-char name).
+- [x] SD pattern JSON: "sine" added to the `meta` osc name table.
+- [x] Persistence: **no NVS bump** — `SavedConfig.osc_type` is already
+      `uint8_t` and old saves never contain 3; `synth_set_osc_type()`'s
+      validation now admits 3, so saved sine types round-trip.
+- [x] Compile verified (58% flash / 23% RAM).
+- [ ] CPU check on device via the heartbeat `load=` figure: worst case
+      6 sinf/sample (3 oscs + 3 octaver layers) at 44.1 kHz; expected well
+      under 25% (Phase 1 measured one sinf/sample = 4.1%). Fallback if
+      needed: 1024-entry float table + linear interpolation.
+- Deliverable: sine joins the waveform cycle on PLAY/PATCH.
+
+### Phase 17 — OSC fine-tune (patch-level, ±50 cents)
+Per-oscillator cents detune for rich unison sounds. **Patch-level** (like
+osc type / glide), NOT sequenced per step — the user chose this; the
+Pattern struct and the NVS bank blob stay untouched.
+- [ ] Engine: `synth_set_osc_fine(osc, int8 cents −50…+50)` + getter;
+      `voice_update_targets()` adds `fine/100.0f` to the note before
+      `midi_to_freq()`. Octaver layers, glide and the sequencer inherit
+      from the same targets; no per-sample cost.
+- [ ] Persistence: `SavedConfig` += `int8_t osc_fine[3]`; **`kCfgMagic`
+      bumped CSY6 → CSY7**, with the CSY5→CSY6 fallback pattern: old saves
+      keep their patterns (bank blob), patch settings load as defaults
+      once.
+- [ ] UI: PATCH page only (edits apply live as usual). Fine-mode toggle
+      mirroring SEQ's `a` ALL-edit: in fine mode `;`/`.` = ±10 cents
+      (plain) and ±1 cent (shift) — per the user's ±10-coarse / 1-cent-fine
+      choice; the existing semitone/octave combos are unchanged. Mode
+      indicator in the PATCH header; `+NNc` shown for the selected osc.
+- [ ] SD pattern JSON `meta` optionally writes the fine offsets
+      (reference only — import stays patch-untouched).
+- [ ] WAV export needs zero changes (renders the live patch).
+- Deliverable: unison detune per oscillator, survives save/load.
+
+### Phase 18 — Named song bundles on SD
+Multiple songs as **self-contained, shareable single files** (the user
+chose bundles over chain-only, and named over numbered slots).
+- [ ] Format: `/card-synth/songs/<name>.json`,
+      `"type":"cardsynth-songbook","version":1`: the 32-slot chain + loop
+      flag + full pattern data (steps/rests/root) for every referenced
+      slot, keyed by slot index; a pattern referenced by two slots is
+      written once. Worst case ~50 patterns ≈ 20–25 KB.
+- [ ] Export: serialize the current chain + every referenced pattern from
+      flash slots.
+- [ ] Import: read into a **heap buffer with a size cap** (the current
+      imports use stack `buf[4100]` — too small for bundles; this is the
+      one deliberate change in the import path). Load writes the bundled
+      patterns into their recorded flash slots (overwrite documented in
+      the README) and loads the chain; slot values clamped 0..50.
+- [ ] UI: name entry via the existing WAV-export naming modal
+      (alphanumeric, ≤ 30 chars, GUID fallback not needed — a bundle
+      requires a name; cancel = `` ` ``). Dynamic scrolling list of
+      `songs/*.json` on the SD page below `fx`: ENTER = load, `w` = save
+      the current chain as a bundle. `SAVED`/`LOADED`/`FAILED` flash as
+      elsewhere.
+- [ ] Keep `song.json` untouched — the quick chain-only export stays;
+      bundles are the archival/shareable form.
+- [ ] README/spec updates for all three features.
+- Deliverable: self-contained named songs that move via the SD page or
+  USB drive mode.
+
 ## Timeline estimate
 ~4–5 weeks remaining (Phases 2–7). Playable mono synth after Phase 2; sequenced after Phase 3.
 
@@ -281,3 +356,21 @@ PC — make file transfer easier".
 2026-12-02: **MIDI master (out) mode (`q`)** — the sequencer's internal tempo/transport drives the wire (24 clocks/quarter + START/STOP, emitter task on the internal transport, 1 ms scheduling); auto-arms the device role when nothing is armed (RG-808-as-slave topology); mutual exclusion with incoming transport while on; SPACE starts the internal transport in master mode (was incorrectly taking the slave-join path — the "running but silent" bug). Verified end-to-end from the PC with `test\midirecv.exe` (clock rate = internal tempo, START/STOP edges). The Roland host path stays dormant (VBUS hardware block) — `q` no longer arms it.
 2026-12-02: **Shipped as 1.0.**
 **All phases (0-15) implemented. todo.md fully covered.**
+2026-12-04: **1.1 scoped** (feasibility studied across synth_engine /
+sequencer / sd_files / main): Phase 16 sine oscillator (no persistence
+changes, CPU check via heartbeat), Phase 17 patch-level ±50-cent per-osc
+fine-tune (CSY7 config bump with CSY6 fallback; Pattern struct untouched),
+Phase 18 named self-contained song bundles on the SD card (heap-buffer
+import path, naming modal reused, `song.json` stays). User decisions
+locked: patch-level detune, bundle files, named slots, ±10-plain/1-cent-
+shift editing. All DSP is one-line-level; the real work is persistence
+plumbing and the SD page UI. Roughly a week total. Awaiting go.
+2026-12-04: **Phase 16 implemented** (sine as the 4th waveform:
+`OscType::Sine`, `sine_sample()` = `sinf(2π·phase)` in both the oscillator
+and octaver-layer render paths, `cycle_osc_type()` %4, "sin"/"sine" in
+`kOscShort`/`kOscNames`, "sine" in the SD meta name table, README/spec
+waveform lists updated; no NVS change needed — `osc_type` is `uint8_t`
+and old saves never hold 3). Compile verified: 58% flash / 23% RAM.
+Remaining (deferred to the morning): flash to the device, heartbeat CPU
+check (expected ≪25% worst case; LUT fallback stands by), listen test,
+and a user save (`w`) to confirm the sine type survives NVS round-trip.
