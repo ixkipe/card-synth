@@ -225,7 +225,7 @@ restores the bundled patterns into their recorded slot numbers
 
 Saving: <kbd>w</kbd> saves the **current pattern** and <kbd>s</kbd> saves
 the **current song chain as a bundle** — both open the name-entry screen
-(alphanumeric, up to 30 characters, DEL erases, <kbd>`</kbd>/fn+esc
+(alphanumeric, up to 30 characters, <kbd>DEL</kbd> erases, <kbd>fn+esc</kbd> / <kbd>\`</kbd>
 cancels). A blank name falls back to `pattern_<GUID>.json` (pattern) or
 `songproject_<GUID>.json` (song bundle). The header
 flashes `SAVED` / `LOADED` / `FAILED`; no card shows `no card`.
