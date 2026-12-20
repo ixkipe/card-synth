@@ -1,6 +1,6 @@
 # CardSynth
 
-**Version 1.1**
+**Version 1.2**
 
 A monophonic synthesizer with a built-in 16-step sequencer for the
 [M5Stack Cardputer ADV](https://shop.m5stack.com/). One key press gives you
@@ -14,6 +14,16 @@ yourself.
 > Library patches: `PATCHES.md`
 
 ---
+
+## What's new in 1.2
+
+- **Battery indicator** — the pack's percentage sits in the top-right
+  corner of every page (green > 30 %, yellow > 15 %, red below)
+- **Note gate** — per pattern: notes play 100 % of a step (default) or
+  **50 %** (<kbd>f</kbd> on the SEQ page; `g50%` in the header) — half a
+  step of sound, half a step of silence. Honored by MIDI-master sync,
+  song chains and the WAV export; saved with the pattern (NVS bank,
+  pattern JSON and song bundles)
 
 ## What's new in 1.1
 
@@ -39,7 +49,8 @@ yourself.
   note, plus ±50-cent fine-tune per oscillator (patch-level, for rich
   unison sounds)
 - **16-step sequencer** — per step: the pitch offset of each of the 3
-  oscillators (−36…+36) and a rest flag; step scale 1/1 … 1/16 (default 1/16)
+  oscillators (−36…+36) and a rest flag; step scale 1/1 … 1/16 (default 1/16);
+  per-pattern **note gate** 100 % / 50 % of a step
 - **FX** — octaver (+1 octave, a copy of **each** of the 3 oscillators) and
   bitcrusher (bit depth 2–16 + sample-hold 1–64 samples)
 - **50 pattern slots** in flash (NVS) — each carries its own root, rests,
@@ -106,6 +117,8 @@ playhead, and a VU meter.
 The D-pad keys (<kbd>;</kbd> up, <kbd>.</kbd> down, <kbd>,</kbd> left,
 <kbd>/</kbd> right) work without fn on every page; the fn+arrow combos do
 the same. The volume level flashes briefly in the header when changed.
+The **battery percentage** sits in the top-right corner of every page
+(read from the ADV's battery ADC; red below 15 %).
 
 ### SEQ — pattern sequencer
 
@@ -120,6 +133,7 @@ A 2×8 grid shows the pitch offsets of the **selected oscillator** at the
 | <kbd>y</kbd> / <kbd>u</kbd> | step offset −12 / +12 |
 | <kbd>a</kbd> | toggle **ALL** edit — the same delta applies to all 3 oscillators at the cursor step |
 | <kbd>r</kbd> | toggle **rest** at the cursor step (shown `---`) |
+| <kbd>f</kbd> | toggle **note gate** 100 % / 50 % of a step (`g100%`/`g50%` in the header) — **per pattern** |
 | <kbd>1</kbd>–<kbd>3</kbd> | select oscillator (whose row is shown/edited) |
 | <kbd>o</kbd> | step scale 1/1 … 1/16 (default 1/16) — **per pattern** |
 | <kbd>-</kbd> / <kbd>=</kbd> | tempo −/+ 1 BPM (with shift: ±10), 20–300 — **per pattern** |
@@ -372,4 +386,5 @@ keyboard health, USB-MIDI counters).
 Phases 0–5 complete (engine, sequencer, FX, persistence, song mode); Phase 7
 (USB-MIDI sync) implemented and unit-tested on the PC, pending the on-device
 Roland T-8/S-1 link test. Remaining: Phase 6 (gain staging, transition
-polish, battery check).
+polish). v1.2 adds the battery indicator (top-right of every page) and the
+per-pattern note gate (100 % / 50 % of a step).

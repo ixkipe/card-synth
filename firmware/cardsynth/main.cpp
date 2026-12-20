@@ -37,6 +37,8 @@
 //   y / u           same offset -12 / +12
 //   r               toggle rest (mute) at the cursor step: the step
 //                   makes no sequencer sound (shown as ---)
+//   f               toggle note gate: 100% (whole step, default) / 50%
+//                   (half a step sound, half a step silence) - per pattern
 //   a               toggle ALL-edit: one delta edits all 3 oscillators
 //                   at the cursor step (header shows ALL)
 //   shift + ,/.     pattern root +-1 octave (left/right = cursor)
@@ -163,7 +165,7 @@ enum Page : uint8_t {
 static uint8_t s_page = PAGE_PLAY;
 
 // firmware version (boot banner + PLAY page header)
-static constexpr const char *kVersion = "1.1";
+static constexpr const char *kVersion = "1.2";
 
 static int    s_sel_osc = 0;         // selected oscillator (0..2)
 static bool   s_fine_mode = false;   // PATCH: fine-mode (cents editing) on
@@ -197,6 +199,13 @@ static constexpr int kSdRows = 9;    // list rows on screen
 static bool   speaker_ok = false;
 static bool   mute = false;
 
+// battery percent, top-right of every page (v1.2). The Cardputer ADV
+// measures the pack on GPIO10 (voltage-divider ADC) — M5.Power maps it
+// to 0..100 %; -1 = unknown/unsupported. Read at boot and every 5 s
+// (a slow-moving value; the UI draw uses the cached reading).
+static int      s_battery = -1;
+static uint32_t s_batt_at = 0;
+
 // keyboard ISR-storm detection: a healthy INT edge rate is a few dozen
 // per burst; an oscillating/stuck INT line produces hundreds per few ms
 // and starves the CPU. On a sustained storm the TCA8418 is fully re-init'd.
@@ -228,6 +237,9 @@ void setup() {
   M5.Display.setTextScroll(true);
   M5.Display.setTextSize(1);
   M5.Display.fillScreen(TFT_BLACK);
+
+  s_battery = M5.Power.getBatteryLevel();   // ADV battery ADC (GPIO10)
+  s_batt_at = millis();
 
   M5.Display.setTextColor(TFT_GREENYELLOW, TFT_BLACK);
   M5.Display.printf("== CardSynth v%s ==\n", kVersion);
@@ -822,6 +834,7 @@ static void handle_keys() {
       if (c == '2') { s_sel_osc = 1; s_seq_dirty = true; }
       if (c == '3') { s_sel_osc = 2; s_seq_dirty = true; }
       if (c == 'a') { s_link_edit = !s_link_edit; s_seq_dirty = true; }
+      if (c == 'f') { seq_set_gate(!seq_gate()); s_seq_dirty = true; }
       if (c == 'o') seq_cycle_scale();
       if (c == 'y') seq_edit_offset(-12);
       if (c == 'u') seq_edit_offset(+12);
@@ -1041,8 +1054,9 @@ static void draw_play_dynamic() {
   M5.Display.print(n ? buf : "FX off");
 
   // header right: transport / mute / volume flash / underrun warning
+  // (the top-right corner beyond x=212 belongs to the battery indicator)
   const AudioStats &ast = audio_core_stats();
-  M5.Display.fillRect(100, 0, 140, 13, TFT_BLACK);
+  M5.Display.fillRect(100, 0, 112, 13, TFT_BLACK);
   M5.Display.setCursor(104, 4);
   if (ast.underruns) {
     M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
@@ -1199,6 +1213,9 @@ static void draw_seq_page() {
 
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   M5.Display.printf("root %s osc%d", note_name(seq_root()), s_sel_osc + 1);
+  // note gate (v1.2): 100% of a step (dim) / 50% staccato (bright)
+  M5.Display.setTextColor(seq_gate() ? TFT_YELLOW : TFT_DARKGREY, TFT_BLACK);
+  M5.Display.printf(" g%d%%", seq_gate() ? 50 : 100);
 
   // step grid: 2 rows x 8 cells of the selected oscillator's offsets
   // (cell = 3 chars + 1 space = 24 px). navy bg = cursor, yellow = playhead
@@ -1232,7 +1249,7 @@ static void draw_seq_page() {
   M5.Display.setCursor(0, 72);
   M5.Display.print("y/u +-12  o scale  -/+ bpm");
   M5.Display.setCursor(0, 82);
-  M5.Display.print("r rest  [/] pat  keys=root");
+  M5.Display.print("r rest  f gate  [/] pat  keys=root");
   M5.Display.setCursor(0, 92);
   M5.Display.print("a ALL-edit  sh+,/. root +-1oct");
   M5.Display.setCursor(0, 102);
@@ -1523,6 +1540,22 @@ static void draw_usb_drive_screen() {
 }
 
 // ------------------------------------------------------------------
+// battery indicator (v1.2): top-right of every page. Drawn after each
+// page pass with an opaque background, so page redraws never wipe it.
+// Green > 30 %, yellow > 15 %, red at or below 15 %; nothing shown when
+// the reading is unavailable.
+// ------------------------------------------------------------------
+static void draw_battery() {
+  M5.Display.fillRect(212, 0, 28, 13, TFT_BLACK);
+  if (s_battery < 0) return;   // unsupported / not read yet: keep it dark
+  M5.Display.setCursor(214, 4);
+  const uint32_t color = s_battery > 30 ? TFT_GREEN
+                          : (s_battery > 15 ? TFT_YELLOW : TFT_RED);
+  M5.Display.setTextColor(color, TFT_BLACK);
+  M5.Display.printf("%d%%", s_battery);
+}
+
+// ------------------------------------------------------------------
 static void draw_status() {
   // boot hold: keep the splash / WDT dump readable for a moment
   static bool s_boot_hold = true;
@@ -1552,6 +1585,8 @@ static void draw_status() {
   } else if (s_patch_dirty) {
     draw_patch_page();
   }
+
+  draw_battery();   // top-right of every page, modals included
 }
 
 void loop() {
@@ -1577,14 +1612,16 @@ void loop() {
     M5Cardputer.Keyboard.readerStats(isr, ev, pass, ovf);
     bool tca_ok = M5.In_I2C.scanID(0x34);   // TCA8418 keyboard controller
     bool es_ok  = M5.In_I2C.scanID(0x18);   // ES8311 codec
-    Serial.printf("[hb] t=%lu held=%d seq=%s song=%s p%02d s%d underrun=%u load=%.1f%% max=%.1f%% ui_gap=%u kbd isr=%u ev=%u pass=%u ovf=%u i2c tca=%d es=%d usb=att%d run%d lock%d bpm%d clk%u sta%u stp%u err%u\n",
+    s_batt_at = now;
+    s_battery = M5.Power.getBatteryLevel(); // battery percent refresh
+    Serial.printf("[hb] t=%lu held=%d seq=%s song=%s p%02d s%d underrun=%u load=%.1f%% max=%.1f%% ui_gap=%u kbd isr=%u ev=%u pass=%u ovf=%u i2c tca=%d es=%d bat=%d g=%d usb=att%d run%d lock%d bpm%d clk%u sta%u stp%u err%u\n",
                   (unsigned long)now, synth_note_stack_size(),
                   seq_running() ? "run" : "off",
                   seq_song_playing() ? (seq_song_loop() ? "loop" : "play") : "off",
                   seq_pattern() + 1, seq_playhead() + 1,
                   s.underruns, s.load_pct, s.load_pct_max, (unsigned)max_gap,
                   (unsigned)isr, (unsigned)ev, (unsigned)pass, (unsigned)ovf,
-                  (int)tca_ok, (int)es_ok,
+                  (int)tca_ok, (int)es_ok, s_battery, seq_gate() ? 50 : 100,
                   (int)usb_midi_attached(), (int)usb_midi_master_running(),
                   (int)usb_midi_locked(), usb_midi_bpm_x100(),
                   (unsigned)usb_midi_diag::clocks(),

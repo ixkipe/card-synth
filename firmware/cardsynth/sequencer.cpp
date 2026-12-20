@@ -32,6 +32,8 @@ struct Pattern {
   // --- per-pattern patch (Phase 19 follow-up) ---
   uint8_t  osc_type[kOscCount];             // OscType 0..3 per osc
   uint8_t  glide;                           // portamento ms (0/20/50/100/200)
+  // --- v1.2: note gate ---
+  uint8_t  gate;                            // 0 = 100% of a step, 1 = 50%
 };
 
 // Migration tiers for the NVS bank blob. The current Pattern's first
@@ -54,9 +56,23 @@ struct PatternPhase19 {                   // Phase 19: 60 bytes (global types/gl
   uint8_t  crush_hold;
   uint16_t bpm_x10;
 };
+struct Pattern11 {                        // v1.1: 64 bytes (no gate)
+  int8_t   offsets[kStepCount][kOscCount];
+  uint16_t mute;
+  uint8_t  root;
+  int8_t   scale;
+  int8_t   fine[kOscCount];
+  uint8_t  octaver;
+  uint8_t  crush_bits;
+  uint8_t  crush_hold;
+  uint16_t bpm_x10;
+  uint8_t  osc_type[kOscCount];
+  uint8_t  glide;
+};
 static_assert(sizeof(PatternLegacy)  == 52, "legacy bank layout drifted");
 static_assert(sizeof(PatternPhase19) == 60, "Phase 19 bank layout drifted");
-static_assert(sizeof(Pattern)        == 64, "bank blob layout drifted");
+static_assert(sizeof(Pattern11)      == 64, "v1.1 bank layout drifted");
+static_assert(sizeof(Pattern)        == 66, "bank blob layout drifted");
 
 static Pattern s_patterns[kPatternCount];
 static Pattern s_shadow[kPatternCount];   // pristine copy: tamper detection
@@ -73,6 +89,17 @@ static uint64_t s_next_us = 0;              // esp_timer us of the next step
 // 64-bit state is touched from two tasks (UI setters vs render-task
 // clock); this spinlock only guards the 64-bit timing words
 static portMUX_TYPE s_seq_mux = portMUX_INITIALIZER_UNLOCKED;
+
+// ------------------------------------------------------------------
+// 50% note gate (v1.2): the gate closes at the half-step point, so the
+// note rings for half a step and half a step is silence. The internal
+// clock schedules the release as an absolute instant (s_gate_us); the
+// external (MIDI master) clock counts MIDI clocks instead
+// (s_ext_gate_clk) — clock boundaries are its musical time.
+// ------------------------------------------------------------------
+static bool     s_gate_pending = false;     // a half-step release is due
+static uint64_t s_gate_us      = 0;         // esp_timer us of that release
+static int      s_ext_gate_clk = 0;         // clocks until the ext release
 
 // ------------------------------------------------------------------
 // USB-MIDI slave mode (Phase 7): while a master drives us (s_ext), the
@@ -108,6 +135,7 @@ static void pattern_defaults(Pattern &p) {
   p.bpm_x10    = 1200;               // 120 BPM
   for (int o = 0; o < kOscCount; o++) p.osc_type[o] = 0;   // square
   p.glide      = 0;                  // glide off
+  p.gate       = 0;                  // note gate: 100% of a step
 }
 
 void seq_init() {
@@ -148,9 +176,8 @@ static void push_pattern_settings(const Pattern &p);
 
 // ------------------------------------------------------------------
 // external clock helpers
-static void fire_step(int step);
+static bool fire_step(int step);
 static bool song_advance();
-
 static int ext_clocks_per_step() {
   // one step = 16/scaleDen MIDI 16ths; 24 clocks per quarter, 6 per 16th
   return 6 * kStepCount / kScaleDen[s_scale];
@@ -183,6 +210,8 @@ static void ext_transport_start(int step, int song_slot) {
   s_step = step;
   s_playhead = -1;
   s_song_tail = false;
+  s_gate_pending = false;
+  s_ext_gate_clk = 0;
   s_next_us = (uint64_t)esp_timer_get_time();   // re-anchor the internal clock
   s_running = true;
   portEXIT_CRITICAL(&s_seq_mux);
@@ -198,6 +227,8 @@ static void ext_transport_stop() {
   s_ext = false;
   s_first_clock = false;
   s_clk = 0;
+  s_ext_gate_clk = 0;
+  s_gate_pending = false;
   portENTER_CRITICAL(&s_seq_mux);
   s_running = false;
   s_next_us = (uint64_t)esp_timer_get_time();   // re-anchor the internal clock
@@ -213,7 +244,11 @@ static void ext_fire_step() {
     ext_transport_stop();
     return;
   }
-  fire_step(s_step);
+  // the 50% gate counts MIDI clocks on the master's stream (all step
+  // scales give an even clocks-per-step, so the half point is exact)
+  const bool fired = fire_step(s_step);
+  s_ext_gate_clk = (fired && s_patterns[s_pattern].gate)
+                     ? ext_clocks_per_step() / 2 : 0;
   s_step++;
   if (s_step >= kStepCount) {
     s_step = 0;
@@ -276,6 +311,10 @@ static void midi_pump() {
         if (++s_clk >= ext_clocks_per_step()) {
           s_clk = 0;
           ext_fire_step();
+        } else if (s_ext_gate_clk > 0 && s_clk >= s_ext_gate_clk) {
+          // 50% gate: close the gate at the half-step clock
+          s_ext_gate_clk = 0;
+          synth_seq_release();
         }
         break;
     }
@@ -329,12 +368,15 @@ static void master_clk_task(void *) {
 bool seq_master_transport_running() { return s_running && !s_ext; }
 float seq_internal_bpm() { return s_bpm; }
 
-static void fire_step(int step) {
+// fire one step; returns true when a note was triggered (false on a
+// rest — the gate was released instead). Callers schedule the 50%-gate
+// release based on this.
+static bool fire_step(int step) {
   const Pattern &p = s_patterns[s_pattern];
   s_playhead = step;
   if (p.mute & (uint16_t)(1u << step)) {
     synth_seq_release();               // rest: sequencer gate off, no retune
-    return;
+    return false;
   }
   for (int o = 0; o < kOscCount; o++)
     synth_set_osc_offset(o, p.offsets[step][o]);
@@ -343,6 +385,7 @@ static void fire_step(int step) {
   const uint8_t root = (synth_note_stack_size() > 0)
                          ? synth_current_note() : p.root;
   synth_seq_trigger(root);
+  return true;
 }
 
 // advance to the next filled song slot (order 0..kSongSlots-1, optional
@@ -359,6 +402,14 @@ void seq_tick() {
   const uint64_t now = (uint64_t)esp_timer_get_time();
   const uint64_t dur = step_duration_us();
 
+  // 50% gate: close the gate at its scheduled half-step instant, BEFORE
+  // the due loop — a release that lands exactly on a boundary happens
+  // just before that boundary's retrigger (gate re-attack, no click)
+  if (s_gate_pending && (int64_t)(now - s_gate_us) >= 0) {
+    s_gate_pending = false;
+    synth_seq_release();
+  }
+
   int due = 0;
   portENTER_CRITICAL(&s_seq_mux);
   uint64_t next = s_next_us;
@@ -371,18 +422,25 @@ void seq_tick() {
   s_next_us = next;
   portEXIT_CRITICAL(&s_seq_mux);
 
-  // fire outside the lock: engine writes must not run in a spinlock
+  // fire outside the lock: engine writes must not run in a spinlock.
+  // b walks the boundary time of each due step (the ones just fired sit
+  // at next - due*dur .. next - dur), anchoring the 50% gate schedule.
+  uint64_t b = next - (uint64_t)due * dur;
   while (due--) {
     if (s_song_tail) {
       // the final step has now rung for its full duration: stop cleanly
       s_song_tail = false;
       s_running = false;
+      s_gate_pending = false;
       synth_seq_release();
       s_song_pos = -1;
       s_playhead = -1;
       break;
     }
-    fire_step(s_step);
+    const bool fired = fire_step(s_step);
+    s_gate_pending = fired && s_patterns[s_pattern].gate;
+    if (s_gate_pending) s_gate_us = b + dur / 2;
+    b += dur;
     s_step++;
     if (s_step >= kStepCount) {
       s_step = 0;
@@ -419,11 +477,13 @@ void seq_run(bool run) {
     s_step = 0;
     s_playhead = -1;
     s_song_tail = false;
+    s_gate_pending = false;
     s_next_us = (uint64_t)esp_timer_get_time();
     s_running = true;
     portEXIT_CRITICAL(&s_seq_mux);
   } else {
     s_running = false;
+    s_gate_pending = false;
     synth_seq_release();
     s_playhead = -1;
   }
@@ -509,6 +569,7 @@ bool seq_song_run(bool run) {
     s_step = 0;
     s_playhead = -1;
     s_song_tail = false;
+    s_gate_pending = false;
     s_next_us = (uint64_t)esp_timer_get_time();
     s_running = true;
     portEXIT_CRITICAL(&s_seq_mux);
@@ -519,6 +580,7 @@ bool seq_song_run(bool run) {
     s_song_pos = -1;
     s_running = false;
     s_song_tail = false;
+    s_gate_pending = false;
     portEXIT_CRITICAL(&s_seq_mux);
     synth_seq_release();
     s_playhead = -1;
@@ -674,6 +736,16 @@ void seq_set_glide_ms(float ms) {
   synth_set_glide_ms((float)stored);
 }
 
+// v1.2: per-pattern note gate — false = 100% of a step (default),
+// true = 50% (the note rings half a step, half a step is silence).
+// Nothing to push to the engine: fire_step reads the current pattern's
+// gate when scheduling the half-step release.
+void seq_set_gate(bool half) {
+  s_patterns[s_pattern].gate = half ? 1 : 0;
+  shadow_sync(s_pattern);
+}
+bool seq_gate() { return s_patterns[s_pattern].gate != 0; }
+
 void seq_set_step_offset(int step, int osc, int8_t semitones) {
   if (step < 0 || step >= kStepCount) return;
   if (osc < 0 || osc >= kOscCount) return;
@@ -799,6 +871,12 @@ void seq_pat_set_glide(int slot, uint8_t ms) {
   shadow_sync(slot);
 }
 
+void seq_pat_set_gate(int slot, bool half) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  s_patterns[slot].gate = half ? 1 : 0;
+  shadow_sync(slot);
+}
+
 int8_t seq_pat_fine(int slot, int osc) {
   if (slot < 0 || slot >= kPatternCount) return 0;
   if (osc < 0 || osc >= kOscCount) return 0;
@@ -826,6 +904,10 @@ int seq_pat_osc_type(int slot, int osc) {
 
 int seq_pat_glide(int slot) {
   return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].glide : 0;
+}
+
+int seq_pat_gate(int slot) {
+  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].gate : 0;
 }
 
 const void *seq_pattern_ptr() { return &s_patterns[s_pattern]; }
@@ -898,6 +980,8 @@ int seq_playhead() { return s_playhead; }
 // upgrade changes nothing until per-pattern edits happen. The config's
 // bpm/scale/octaver/crush fields are now only that seed (kept for future
 // migrations) — the per-pattern values in the bank win once present.
+// v1.2: per-pattern note gate appended (records 64 → 66 bytes); a v1.1
+// bank (64-byte records) is migrated the same way, gate = 100%.
 static constexpr uint32_t kCfgMagic  = 0x43535937;   // "CSY7"
 static constexpr uint32_t kCfgMagic6 = 0x43535936;   // "CSY6" (pre-fine-tune)
 static bool s_nvs_legacy = false;   // loaded from the legacy patN format
@@ -1004,15 +1088,37 @@ bool seq_nvs_load() {
   bool seed_patch    = false;   // patterns lack osc types/glide
   static PatternLegacy  s_legacy_bank[kPatternCount];   // migration scratch
   static PatternPhase19 s_bank19[kPatternCount];
+  static Pattern11      s_bank11[kPatternCount];
 
-  // bank blob, three record formats (fields are only ever appended, so a
+  // bank blob, four record formats (fields are only ever appended, so a
   // tier is read field-by-field and its missing tail defaults / seeds):
-  //   64 B — current   (per-pattern settings AND types/glide)
+  //   66 B — current   (per-pattern settings, types/glide AND note gate)
+  //   64 B — v1.1      (per-pattern settings AND types/glide)
   //   60 B — Phase 19  (per-pattern settings, global types/glide)
   //   52 B — 1.0       (offsets/mute/root only)
   size_t nb = prefs.getBytes("bank", s_patterns, sizeof(s_patterns));
   if (nb == sizeof(s_patterns)) {
     loaded = kPatternCount;
+  } else if (prefs.getBytes("bank", s_bank11, sizeof(s_bank11)) ==
+             sizeof(s_bank11)) {
+    for (int i = 0; i < kPatternCount; i++) {
+      Pattern &p = s_patterns[i];
+      const Pattern11 &q = s_bank11[i];
+      memcpy(p.offsets, q.offsets, sizeof(p.offsets));
+      p.mute = q.mute;
+      p.root = q.root;
+      p.scale = q.scale;
+      memcpy(p.fine, q.fine, sizeof(p.fine));
+      p.octaver = q.octaver;
+      p.crush_bits = q.crush_bits;
+      p.crush_hold = q.crush_hold;
+      p.bpm_x10 = q.bpm_x10;
+      memcpy(p.osc_type, q.osc_type, sizeof(p.osc_type));
+      p.glide = q.glide;
+      p.gate = 0;   // v1.2 addition: whole-step gate everywhere
+    }
+    loaded = kPatternCount;
+    Serial.println("[nvs] v1.1 bank migrated (per-pattern note gate added)");
   } else if (prefs.getBytes("bank", s_bank19, sizeof(s_bank19)) ==
              sizeof(s_bank19)) {
     for (int i = 0; i < kPatternCount; i++) {

@@ -39,6 +39,10 @@ static uint32_t s_t0 = 0;
 static char     s_name[48] = "";
 static int16_t  s_buf[kBufFrames];
 static File     s_file;
+// 50% note gate (v1.2): the current slot's gate state; the half-step
+// release fires once per step, exactly like the live sequencer's
+static bool     s_gate_half = false;
+static bool     s_gate_done = true;
 
 // ------------------------------------------------------------------
 static uint64_t umin64(uint64_t a, uint64_t b) { return a < b ? a : b; }
@@ -46,6 +50,8 @@ static uint64_t umin64(uint64_t a, uint64_t b) { return a < b ? a : b; }
 // fire the current step of the current pattern on the offline voice
 static void fire_current() {
   const int slot = s_filled[s_pos];
+  s_gate_half = seq_pat_gate(slot) != 0;
+  s_gate_done = true;                  // nothing scheduled until a trigger
   if (seq_pat_step_muted(slot, s_step)) {
     synth_seq_release();               // rest: sequencer gate off
     return;
@@ -53,6 +59,7 @@ static void fire_current() {
   for (int o = 0; o < 3; o++)
     synth_set_osc_offset(o, seq_pat_step_offset(slot, s_step, o));
   synth_seq_trigger(seq_pat_root(slot));
+  s_gate_done = false;                 // 50% gate: release at the half step
 }
 
 // enter a chain slot: push THAT slot's scale/tempo/fine/FX into the live
@@ -281,6 +288,12 @@ bool wav_export_tick() {
     s_in_step += n;
     s_done += n;
     made += n;
+    // 50% gate: close the gate at the half-step point (the release ramp
+    // renders through the same offline voice — matches live playback)
+    if (s_gate_half && !s_gate_done && s_in_step >= (s_step_len >> 1)) {
+      synth_seq_release();
+      s_gate_done = true;
+    }
   }
 
   if (phase0 == EX_PEAK) {

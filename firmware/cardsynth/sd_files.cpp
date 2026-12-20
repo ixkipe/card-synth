@@ -227,6 +227,8 @@ static bool parse_pattern_obj(const char *s, const char *end, int slot) {
     if (glide < 0.0f)   glide = 0.0f;
     if (glide > 200.0f) glide = 200.0f;
     seq_pat_set_glide(slot, (uint8_t)(glide + 0.5f));
+    const int gate = json_scalar_int(s, "gate", end, 100);   // percent
+    seq_pat_set_gate(slot, gate == 50);   // anything else reads as 100%
   }
   return true;
 }
@@ -253,7 +255,8 @@ static void write_pattern_body(File &f, int slot) {
            seq_pat_crush_hold(slot));
   for (int o = 0; o < kOscCount; o++)
     f.printf("%s\"%s\"", o ? "," : "", kOscName[seq_pat_osc_type(slot, o)]);
-  f.printf("],\"glide_ms\":%d}\n", seq_pat_glide(slot));
+  f.printf("],\"glide_ms\":%d,\"gate\":%d}\n",
+           seq_pat_glide(slot), seq_pat_gate(slot) ? 50 : 100);
 }
 
 // ------------------------------------------------------------------

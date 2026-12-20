@@ -59,6 +59,15 @@ const char *seq_scale_name(int index);
 void seq_set_fine(int osc, int8_t cents);          // -50..+50, current pattern
 void seq_set_osc_type(int osc, OscType type);      // current pattern
 void seq_set_glide_ms(float ms);                   // current pattern (ms)
+
+// v1.2: per-pattern note gate — false = 100% of a step (default), true =
+// 50% (the note rings for half the step, then half a step of silence).
+// Honored on the internal clock, a MIDI master's clock and the offline
+// WAV render alike.
+void seq_set_gate(bool half);
+bool seq_gate();
+void seq_pat_set_gate(int slot, bool half);        // SD import/export
+int  seq_pat_gate(int slot);                       // 0 = 100%, 1 = 50%
 void seq_fx_set_octaver(int mode);                 // 0 off, 1 = +1
 void seq_fx_set_crush_bits(int bits);              // 2..16 (16 = clean)
 void seq_fx_set_crush_hold(int hold);              // 1..64 samples (1 = off)
