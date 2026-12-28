@@ -229,6 +229,13 @@ static bool parse_pattern_obj(const char *s, const char *end, int slot) {
     seq_pat_set_glide(slot, (uint8_t)(glide + 0.5f));
     const int gate = json_scalar_int(s, "gate", end, 100);   // percent
     seq_pat_set_gate(slot, gate == 50);   // anything else reads as 100%
+    // v1.3 gate-LFO (absent in older files -> off); amount in % steps
+    // of 25, rate recovered from the beats-per-cycle value
+    const float glb = json_scalar_float(s, "gate_lfo_beats", end, 0.0f);
+    const int   glw = json_scalar_int(s, "gate_lfo_wave", end, 0);
+    const int   gla = json_scalar_int(s, "gate_lfo_amount", end, 0);
+    seq_pat_set_gate_lfo(slot, seq_gate_lfo_rate_from_beats(glb), glw,
+                         gla / 25);
   }
   return true;
 }
@@ -255,8 +262,12 @@ static void write_pattern_body(File &f, int slot) {
            seq_pat_crush_hold(slot));
   for (int o = 0; o < kOscCount; o++)
     f.printf("%s\"%s\"", o ? "," : "", kOscName[seq_pat_osc_type(slot, o)]);
-  f.printf("],\"glide_ms\":%d,\"gate\":%d}\n",
-           seq_pat_glide(slot), seq_pat_gate(slot) ? 50 : 100);
+  f.printf("],\"glide_ms\":%d,\"gate\":%d,\"gate_lfo_beats\":%.4g,"
+           "\"gate_lfo_wave\":%d,\"gate_lfo_amount\":%d}\n",
+           seq_pat_glide(slot), seq_pat_gate(slot) ? 50 : 100,
+           (double)seq_gate_lfo_beats(seq_pat_gate_lfo_rate(slot)),
+           seq_pat_gate_lfo_wave(slot),
+           seq_pat_gate_lfo_amount(slot) * 25);
 }
 
 // ------------------------------------------------------------------

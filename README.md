@@ -1,6 +1,6 @@
 # CardSynth
 
-**Version 1.2**
+**Version 1.3**
 
 A monophonic synthesizer with a built-in 16-step sequencer for the
 [M5Stack Cardputer ADV](https://shop.m5stack.com/). One key press gives you
@@ -14,6 +14,17 @@ yourself.
 > Library patches: `PATCHES.md`
 
 ---
+
+## What's new in 1.3
+
+- **Gate-LFO** — tempo-synced volume modulation, **per pattern**. Rates
+  1/2, 1/4, 1/8, 1/16 plus the dotted 1/4D (1.5 beats) and 1/8D
+  (0.75 beats); sawtooth (ramps 0→full, hard wrap click is part of the
+  sound) or inverted sawtooth (full→0, click-free); depth 0/25/50/75/100 %.
+  <kbd>l</kbd>/<kbd>k</kbd>/<kbd>j</kbd> on the FX page, shown as
+  `gateLFO 1/8D inv 75%`. Follows the pattern's own tempo (or a MIDI
+  master's measured tempo while slaved), restarts on every downbeat,
+  affects live playing too, and the WAV export renders it.
 
 ## What's new in 1.2
 
@@ -53,6 +64,9 @@ yourself.
   per-pattern **note gate** 100 % / 50 % of a step
 - **FX** — octaver (+1 octave, a copy of **each** of the 3 oscillators) and
   bitcrusher (bit depth 2–16 + sample-hold 1–64 samples)
+- **Gate-LFO** — tempo-synced volume modulation (trance gate), per
+  pattern: 1/2…1/16 + dotted 1/4D / 1/8D, saw or inverted saw,
+  0–100 % depth in 25 % steps
 - **50 pattern slots** in flash (NVS) — each carries its own root, rests,
   step offsets, **scale, tempo, fine-tune, FX, oscillator types and
   glide**, applied live on every pattern switch; the global config only
@@ -166,10 +180,19 @@ All edits apply to the sounding note immediately.
 | <kbd>o</kbd> | octaver: off → +1 (copies each of the 3 oscillators one octave up) |
 | <kbd>;</kbd> / <kbd>.</kbd> | bitcrusher depth ±1 bit (shift ±4); 16 = clean |
 | <kbd>,</kbd> / <kbd>/</kbd> | sample-hold ±1 (shift ±8); 1 = off |
+| <kbd>l</kbd> | **gate-LFO** rate: off → 1/2 → 1/4 → 1/8 → 1/16 → 1/4D → 1/8D — **per pattern** |
+| <kbd>k</kbd> | gate-LFO wave: saw (0→full) / inverted (full→0) |
+| <kbd>j</kbd> | gate-LFO amount: 0 / 25 / 50 / 75 / 100 % |
 
-Inactive FX show dimmed. FX is **per pattern**: editing writes the current
-pattern's settings, and a pattern switch (or a song-chain boundary) brings
-that pattern's FX with it.
+Inactive FX show dimmed. The gate-LFO multiplies the voice volume before
+the crusher (so the crusher crunches the modulated signal) and composes
+with the SEQ page's 100 %/50 % note gate. It runs at the pattern's own
+tempo — or a USB-MIDI master's measured tempo while slaved — re-starts
+on every downbeat (transport start, pattern switch, song-chain
+boundary), keeps playing live keys rhythmic, and the WAV export renders
+it identically. FX is **per pattern**: editing writes the current
+pattern's settings, and a pattern switch (or a song-chain boundary)
+brings that pattern's FX with it.
 
 ### SONG — pattern chains
 
@@ -226,9 +249,10 @@ bundles), listed with sizes in one scrolling list with section headers.
 
 **Pattern files** (`patterns/<name>.json`, JSON v2) hold everything one
 pattern needs: root, rests, step offsets **plus the per-pattern settings**
-(scale, tempo, fine-tune, FX, oscillator types, glide). Loading a pattern
-fills the **currently selected pattern** with all of it. Older 1.0-era
-files (steps/root/rests only) still load — pattern-only.
+(scale, tempo, fine-tune, FX, oscillator types, glide, note gate,
+gate-LFO). Loading a pattern fills the **currently selected pattern**
+with all of it. Older 1.0-era files (steps/root/rests only) still load —
+pattern-only.
 
 **Song bundles** (`songs/<name>.json`) are **self-contained**: the 32-slot
 chain + loop flag, and a full copy of every referenced pattern (deduped —
@@ -386,5 +410,6 @@ keyboard health, USB-MIDI counters).
 Phases 0–5 complete (engine, sequencer, FX, persistence, song mode); Phase 7
 (USB-MIDI sync) implemented and unit-tested on the PC, pending the on-device
 Roland T-8/S-1 link test. Remaining: Phase 6 (gain staging, transition
-polish). v1.2 adds the battery indicator (top-right of every page) and the
-per-pattern note gate (100 % / 50 % of a step).
+polish). v1.2 added the battery indicator (top-right of every page) and
+the per-pattern note gate (100 % / 50 % of a step); v1.3 adds the
+tempo-synced gate-LFO (1/2…1/16 + dotted, saw/inverted saw, 0–100 %).

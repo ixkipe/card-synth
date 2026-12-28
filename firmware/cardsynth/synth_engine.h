@@ -4,7 +4,8 @@
 // (alias-free) plus a table-free sinf sine — each pitched -36/+36
 // semitones relative to the played note, exponential
 // portamento glide and fixed short de-click ramps. No envelope, no
-// filter, no LFO (per spec).
+// filter; the only modulation is the v1.3 tempo-synced gate-LFO
+// (volume) pushed in by the sequencer.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -52,6 +53,18 @@ uint8_t synth_current_note();                  // sounding note, 0xFF when none
 // the live-key note stack: a held key still wins as the root.
 void synth_seq_trigger(uint8_t root_note);
 void synth_seq_release();
+
+// v1.3: tempo-synced gate-LFO (volume tremolo / trance gate). The LFO
+// multiplies the voice gain BEFORE the FX, so the crusher crunches the
+// modulated signal. period = samples per LFO cycle (0 = off), computed
+// by the sequencer from the pattern's own tempo (or a MIDI master's
+// measured tempo while slaved); wave 0 = saw (ramps 0 -> 1, hard wrap
+// click at the top is part of the sound), 1 = inverted (1 -> 0,
+// click-free); amount 0..100 % depth. The phase advances once per
+// rendered frame (runs through silence too) and wraps at the period —
+// incremental, so it never drifts and a tempo change keeps the phase.
+void synth_set_gate_lfo(uint32_t period_samples, int wave, int amount_pct);
+void synth_gate_lfo_resync();          // phase -> 0 (transport start)
 
 // FX (post voice-sum): octaver adds one oscillator per voice oscillator,
 // each copying its source one octave up (C4+E4+G4 -> also C5+E5+G5);

@@ -68,6 +68,26 @@ void seq_set_gate(bool half);
 bool seq_gate();
 void seq_pat_set_gate(int slot, bool half);        // SD import/export
 int  seq_pat_gate(int slot);                       // 0 = 100%, 1 = 50%
+
+// v1.3: per-pattern tempo-synced gate-LFO (volume). rate 0 = off,
+// 1..6 -> 1/2 1/4 1/8 1/16 1/4D 1/8D (dotted = 1.5 / 0.75 beats per
+// cycle); wave 0 = saw (ramps 0->1), 1 = inverted (1->0); amount index
+// 0..4 -> 0/25/50/75/100 % depth. The period is pushed to the engine
+// from the pattern's own tempo (or the master's measured tempo while
+// slaved); phase re-anchors on transport start / pattern switch.
+void seq_set_gate_lfo_rate(int rate);
+int  seq_gate_lfo_rate();
+void seq_set_gate_lfo_wave(int wave);
+int  seq_gate_lfo_wave();
+void seq_set_gate_lfo_amount(int index);
+int  seq_gate_lfo_amount();
+const char *seq_gate_lfo_rate_name(int rate);      // "off"/"1/2"/"1/4D"...
+float seq_gate_lfo_beats(int rate);                // beats per cycle (0 = off)
+int   seq_gate_lfo_rate_from_beats(float beats);   // SD import (unknown -> off)
+void  seq_pat_set_gate_lfo(int slot, int rate, int wave, int amount);
+int   seq_pat_gate_lfo_rate(int slot);
+int   seq_pat_gate_lfo_wave(int slot);
+int   seq_pat_gate_lfo_amount(int slot);
 void seq_fx_set_octaver(int mode);                 // 0 off, 1 = +1
 void seq_fx_set_crush_bits(int bits);              // 2..16 (16 = clean)
 void seq_fx_set_crush_hold(int hold);              // 1..64 samples (1 = off)

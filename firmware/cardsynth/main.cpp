@@ -77,6 +77,11 @@
 //   o               cycle octaver: off / +1 (per-osc copies)
 //   up / down       crusher bit depth +-1 (shift: +-4), 16 = clean
 //   left / right    crusher sample-hold +-1 (shift: +-8)
+//   l               cycle gate-LFO rate: off, 1/2, 1/4, 1/8, 1/16,
+//                   1/4D, 1/8D (tempo-synced volume; dotted = 1.5 /
+//                   0.75 beats per cycle)
+//   k               gate-LFO wave: saw (0->1) / inverted (1->0)
+//   j               gate-LFO amount: 0 / 25 / 50 / 75 / 100 %
 //   TAB / ESC       leave the page (ESC also panics)
 
 #include <M5Unified.h>
@@ -165,7 +170,7 @@ enum Page : uint8_t {
 static uint8_t s_page = PAGE_PLAY;
 
 // firmware version (boot banner + PLAY page header)
-static constexpr const char *kVersion = "1.2";
+static constexpr const char *kVersion = "1.3";
 
 static int    s_sel_osc = 0;         // selected oscillator (0..2)
 static bool   s_fine_mode = false;   // PATCH: fine-mode (cents editing) on
@@ -954,6 +959,10 @@ static void handle_keys() {
     for (int i = 0; i < fresh_n; i++) {
       const char c = fresh[i];
       if (c == 'o') { seq_fx_set_octaver(synth_octaver() ? 0 : 1); s_fx_dirty = true; }
+      // v1.3 gate-LFO: rate / wave / amount on j / k / l
+      if (c == 'l') { seq_set_gate_lfo_rate((seq_gate_lfo_rate() + 1) % 7); s_fx_dirty = true; }
+      if (c == 'k') { seq_set_gate_lfo_wave(!seq_gate_lfo_wave()); s_fx_dirty = true; }
+      if (c == 'j') { seq_set_gate_lfo_amount((seq_gate_lfo_amount() + 1) % 5); s_fx_dirty = true; }
     }
     if (d.up)        { seq_fx_set_crush_bits(synth_crush_bits() + (st.shift ? 4 : 1)); s_fx_dirty = true; }
     if (d.down)      { seq_fx_set_crush_bits(synth_crush_bits() - (st.shift ? 4 : 1)); s_fx_dirty = true; }
@@ -1051,6 +1060,11 @@ static void draw_play_dynamic() {
   if (synth_crush_bits() < 16 || synth_crush_hold() > 1)
     n += snprintf(buf + n, sizeof(buf) - n, " CRU%d/%d",
                   synth_crush_bits(), synth_crush_hold());
+  // v1.3: the gate-LFO rate joins the FX chip line when active
+  const int lfo_rate = seq_gate_lfo_rate();
+  if (lfo_rate)
+    n += snprintf(buf + n, sizeof(buf) - n, " L%s",
+                  seq_gate_lfo_rate_name(lfo_rate));
   M5.Display.print(n ? buf : "FX off");
 
   // header right: transport / mute / volume flash / underrun warning
@@ -1284,11 +1298,27 @@ static void draw_fx_page() {
   if (synth_crush_hold() > 1) M5.Display.printf("hold    %d smpl", synth_crush_hold());
   else                        M5.Display.print("hold    off");
 
+  // v1.3 gate-LFO (tempo-synced volume): rate, wave, depth
+  M5.Display.setCursor(0, 58);
+  const int lfo_rate = seq_gate_lfo_rate();
+  if (lfo_rate == 0) {
+    M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    M5.Display.print("gateLFO off");
+  } else {
+    static const char *const kLfoWaveName[2] = { "saw", "inv" };
+    M5.Display.setTextColor(TFT_GREENYELLOW, TFT_BLACK);
+    M5.Display.printf("gateLFO %-4s %-3s %d%%", seq_gate_lfo_rate_name(lfo_rate),
+                      kLfoWaveName[seq_gate_lfo_wave() ? 1 : 0],
+                      seq_gate_lfo_amount() * 25);
+  }
+
   M5.Display.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  M5.Display.setCursor(0, 62);
+  M5.Display.setCursor(0, 76);
   M5.Display.print("o octaver   ;/. bits +-1");
-  M5.Display.setCursor(0, 72);
+  M5.Display.setCursor(0, 86);
   M5.Display.print(",/. hold +-1  (shift x4/x8)");
+  M5.Display.setCursor(0, 96);
+  M5.Display.print("l rate  k wave  j amount");
 }
 
 // ------------------------------------------------------------------
@@ -1614,7 +1644,7 @@ void loop() {
     bool es_ok  = M5.In_I2C.scanID(0x18);   // ES8311 codec
     s_batt_at = now;
     s_battery = M5.Power.getBatteryLevel(); // battery percent refresh
-    Serial.printf("[hb] t=%lu held=%d seq=%s song=%s p%02d s%d underrun=%u load=%.1f%% max=%.1f%% ui_gap=%u kbd isr=%u ev=%u pass=%u ovf=%u i2c tca=%d es=%d bat=%d g=%d usb=att%d run%d lock%d bpm%d clk%u sta%u stp%u err%u\n",
+    Serial.printf("[hb] t=%lu held=%d seq=%s song=%s p%02d s%d underrun=%u load=%.1f%% max=%.1f%% ui_gap=%u kbd isr=%u ev=%u pass=%u ovf=%u i2c tca=%d es=%d bat=%d g=%d lfo=%s usb=att%d run%d lock%d bpm%d clk%u sta%u stp%u err%u\n",
                   (unsigned long)now, synth_note_stack_size(),
                   seq_running() ? "run" : "off",
                   seq_song_playing() ? (seq_song_loop() ? "loop" : "play") : "off",
@@ -1622,6 +1652,7 @@ void loop() {
                   s.underruns, s.load_pct, s.load_pct_max, (unsigned)max_gap,
                   (unsigned)isr, (unsigned)ev, (unsigned)pass, (unsigned)ovf,
                   (int)tca_ok, (int)es_ok, s_battery, seq_gate() ? 50 : 100,
+                  seq_gate_lfo_rate_name(seq_gate_lfo_rate()),
                   (int)usb_midi_attached(), (int)usb_midi_master_running(),
                   (int)usb_midi_locked(), usb_midi_bpm_x100(),
                   (unsigned)usb_midi_diag::clocks(),

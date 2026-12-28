@@ -68,6 +68,7 @@ static void fire_current() {
 static void enter_slot() {
   const int slot = s_filled[s_pos];
   seq_pat_push_settings(slot);
+  synth_gate_lfo_resync();   // each slot's LFO restarts on its downbeat
   const float bpm = seq_pat_bpm(slot);
   const int den = 1 << seq_pat_scale(slot);
   s_step_len = (uint64_t)(60.0f / bpm * (4.0f / (float)den) * 44100.0f + 0.5f);

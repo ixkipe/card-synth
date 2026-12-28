@@ -34,6 +34,10 @@ struct Pattern {
   uint8_t  glide;                           // portamento ms (0/20/50/100/200)
   // --- v1.2: note gate ---
   uint8_t  gate;                            // 0 = 100% of a step, 1 = 50%
+  // --- v1.3: tempo-synced gate-LFO (volume) ---
+  uint8_t  gate_lfo_rate;                   // 0 off, 1..6 -> kLfoBeats
+  uint8_t  gate_lfo_wave;                   // 0 saw (0->1), 1 inverted (1->0)
+  uint8_t  gate_lfo_amount;                 // 0..4 -> 0/25/50/75/100 %
 };
 
 // Migration tiers for the NVS bank blob. The current Pattern's first
@@ -69,10 +73,25 @@ struct Pattern11 {                        // v1.1: 64 bytes (no gate)
   uint8_t  osc_type[kOscCount];
   uint8_t  glide;
 };
+struct Pattern12 {                        // v1.2: 66 bytes (no gate-LFO)
+  int8_t   offsets[kStepCount][kOscCount];
+  uint16_t mute;
+  uint8_t  root;
+  int8_t   scale;
+  int8_t   fine[kOscCount];
+  uint8_t  octaver;
+  uint8_t  crush_bits;
+  uint8_t  crush_hold;
+  uint16_t bpm_x10;
+  uint8_t  osc_type[kOscCount];
+  uint8_t  glide;
+  uint8_t  gate;
+};
 static_assert(sizeof(PatternLegacy)  == 52, "legacy bank layout drifted");
 static_assert(sizeof(PatternPhase19) == 60, "Phase 19 bank layout drifted");
 static_assert(sizeof(Pattern11)      == 64, "v1.1 bank layout drifted");
-static_assert(sizeof(Pattern)        == 66, "bank blob layout drifted");
+static_assert(sizeof(Pattern12)      == 66, "v1.2 bank layout drifted");
+static_assert(sizeof(Pattern)        == 68, "bank blob layout drifted");
 
 static Pattern s_patterns[kPatternCount];
 static Pattern s_shadow[kPatternCount];   // pristine copy: tamper detection
@@ -101,6 +120,10 @@ static bool     s_gate_pending = false;     // a half-step release is due
 static uint64_t s_gate_us      = 0;         // esp_timer us of that release
 static int      s_ext_gate_clk = 0;         // clocks until the ext release
 
+// v1.3 gate-LFO: last master bpm reading pushed to the engine while a
+// master drives (so the period is re-pushed only when it moves)
+static int s_lfo_bpm_seen = 0;
+
 // ------------------------------------------------------------------
 // USB-MIDI slave mode (Phase 7): while a master drives us (s_ext), the
 // steps fire on its timing clocks and the internal clock is frozen.
@@ -125,6 +148,11 @@ static bool    s_song_tail   = false;
 static const int        kScaleDen[5]  = { 1, 2, 4, 8, 16 };
 static const char *const kScaleName[5] = { "1/1", "1/2", "1/4", "1/8", "1/16" };
 
+// v1.3 gate-LFO rates: index 0 = off, 1..6 = beats per LFO cycle
+// (dotted values sync back to the 16-step grid every 2 cycles)
+static const float        kLfoBeats[7] = { 0.0f, 2.0f, 1.0f, 0.5f, 0.25f, 1.5f, 0.75f };
+static const char *const kLfoName[7]   = { "off", "1/2", "1/4", "1/8", "1/16", "1/4D", "1/8D" };
+
 // per-pattern settings defaults (seq_init + NVS migrations)
 static void pattern_defaults(Pattern &p) {
   p.scale      = 4;                  // 1/16 (default per spec)
@@ -136,6 +164,9 @@ static void pattern_defaults(Pattern &p) {
   for (int o = 0; o < kOscCount; o++) p.osc_type[o] = 0;   // square
   p.glide      = 0;                  // glide off
   p.gate       = 0;                  // note gate: 100% of a step
+  p.gate_lfo_rate   = 0;             // gate-LFO off
+  p.gate_lfo_wave   = 0;             // saw
+  p.gate_lfo_amount = 0;             // 0 % depth
 }
 
 void seq_init() {
@@ -175,6 +206,34 @@ static uint64_t step_duration_us() {
 static void push_pattern_settings(const Pattern &p);
 
 // ------------------------------------------------------------------
+// v1.3: compute and push the gate-LFO period for one pattern at the
+// given bpm. The engine keeps its phase (only rate/wave/depth change),
+// so tempo edits stay click-free and musical. A pattern with the LFO
+// off (rate 0) pushes period 0.
+static void push_gate_lfo(const Pattern &p, float bpm) {
+  const int rate = (p.gate_lfo_rate < 7) ? p.gate_lfo_rate : 0;
+  const float beats = kLfoBeats[rate];
+  uint32_t period = 0;
+  if (beats > 0.0f && bpm >= 20.0f) {
+    period = (uint32_t)(60.0f / bpm * beats * (float)kSampleRate + 0.5f);
+    if (period < 64) period = 64;   // paranoia: non-degenerate cycle
+  }
+  synth_set_gate_lfo(period, p.gate_lfo_wave ? 1 : 0,
+                     (p.gate_lfo_amount <= 4) ? (int)p.gate_lfo_amount * 25 : 0);
+}
+
+// the tempo the LFO should follow right now: while a master drives the
+// transport, that is the master's measured tempo (the pattern's own
+// tempo is untouched underneath and comes back on disconnect)
+static float live_bpm() {
+  if (s_ext && usb_midi_locked()) {
+    const int x100 = usb_midi_bpm_x100();
+    if (x100 > 0) return (float)x100 / 100.0f;
+  }
+  return s_bpm;
+}
+
+// ------------------------------------------------------------------
 // external clock helpers
 static bool fire_step(int step);
 static bool song_advance();
@@ -212,6 +271,7 @@ static void ext_transport_start(int step, int song_slot) {
   s_song_tail = false;
   s_gate_pending = false;
   s_ext_gate_clk = 0;
+  s_lfo_bpm_seen = 0;   // the next master clock re-pushes the LFO period
   s_next_us = (uint64_t)esp_timer_get_time();   // re-anchor the internal clock
   s_running = true;
   portEXIT_CRITICAL(&s_seq_mux);
@@ -221,6 +281,7 @@ static void ext_transport_start(int step, int song_slot) {
   // a song START switched s_pattern: push that pattern's own scale/
   // tempo/fine/FX (outside the spinlock — the push writes engine state)
   push_pattern_settings(s_patterns[s_pattern]);
+  synth_gate_lfo_resync();   // the LFO restarts on the downbeat
 }
 
 static void ext_transport_stop() {
@@ -396,7 +457,16 @@ void seq_tick() {
   // USB-MIDI master transport first: it can start/stop/reposition us and,
   // while it drives (s_ext), it owns the steps completely.
   midi_pump();
-  if (s_ext) return;
+  if (s_ext) {
+    // v1.3: keep the gate-LFO on the master's tempo (measured, smoothed;
+    // pushed only when the reading moves — not on every clock)
+    const int x100 = usb_midi_bpm_x100();
+    if (x100 > 0 && x100 != s_lfo_bpm_seen) {
+      s_lfo_bpm_seen = x100;
+      push_gate_lfo(s_patterns[s_pattern], (float)x100 / 100.0f);
+    }
+    return;
+  }
 
   if (!s_running) return;
   const uint64_t now = (uint64_t)esp_timer_get_time();
@@ -466,6 +536,7 @@ static bool song_advance() {
   s_song_pos = n;
   s_pattern = s_song[n] - 1;     // edits follow what is heard
   push_pattern_settings(s_patterns[s_pattern]);   // the slot's own sound
+  synth_gate_lfo_resync();       // each slot's LFO restarts on its downbeat
   return true;
 }
 
@@ -481,6 +552,7 @@ void seq_run(bool run) {
     s_next_us = (uint64_t)esp_timer_get_time();
     s_running = true;
     portEXIT_CRITICAL(&s_seq_mux);
+    synth_gate_lfo_resync();   // the LFO restarts on the downbeat
   } else {
     s_running = false;
     s_gate_pending = false;
@@ -574,6 +646,7 @@ bool seq_song_run(bool run) {
     s_running = true;
     portEXIT_CRITICAL(&s_seq_mux);
     push_pattern_settings(s_patterns[s_pattern]);   // outside the spinlock
+    synth_gate_lfo_resync();   // the LFO restarts on the downbeat
   } else {
     portENTER_CRITICAL(&s_seq_mux);
     s_song_mode = false;
@@ -607,6 +680,8 @@ static void push_pattern_settings(const Pattern &p) {
   if (bpm < 20.0f)  bpm = 20.0f;
   if (bpm > 300.0f) bpm = 300.0f;
   s_bpm = bpm;
+  // v1.3: this pattern's own gate-LFO, tempo-synced from its own bpm
+  push_gate_lfo(p, bpm);
   for (int o = 0; o < kOscCount; o++) synth_set_osc_fine(o, p.fine[o]);
   synth_set_octaver(p.octaver ? 1 : 0);
   synth_set_crush_bits(p.crush_bits);
@@ -653,6 +728,9 @@ void seq_set_bpm(float bpm) {
   s_patterns[s_pattern].bpm_x10 = (uint16_t)(bpm * 10.0f + 0.5f);
   shadow_sync(s_pattern);
   s_bpm = bpm;
+  // v1.3: the gate-LFO follows the live tempo (the master's while
+  // slaved, else the freshly edited one)
+  push_gate_lfo(s_patterns[s_pattern], live_bpm());
 }
 float seq_bpm() {
   // while a USB-MIDI master is synced, its measured tempo is only borrowed
@@ -745,6 +823,51 @@ void seq_set_gate(bool half) {
   shadow_sync(s_pattern);
 }
 bool seq_gate() { return s_patterns[s_pattern].gate != 0; }
+
+// ------------------------------------------------------------------
+// v1.3: per-pattern tempo-synced gate-LFO (volume). UI edits write the
+// CURRENT pattern and re-push the live period from the tempo the LFO
+// should follow right now (the master's while slaved, else the
+// pattern's own). Per-pattern like every other sound setting.
+void seq_set_gate_lfo_rate(int rate) {
+  if (rate < 0) rate = 0;
+  if (rate > 6) rate = 6;
+  s_patterns[s_pattern].gate_lfo_rate = (uint8_t)rate;
+  shadow_sync(s_pattern);
+  push_gate_lfo(s_patterns[s_pattern], live_bpm());
+}
+int seq_gate_lfo_rate() { return s_patterns[s_pattern].gate_lfo_rate; }
+
+void seq_set_gate_lfo_wave(int wave) {
+  s_patterns[s_pattern].gate_lfo_wave = wave ? 1 : 0;
+  shadow_sync(s_pattern);
+  push_gate_lfo(s_patterns[s_pattern], live_bpm());
+}
+int seq_gate_lfo_wave() { return s_patterns[s_pattern].gate_lfo_wave; }
+
+void seq_set_gate_lfo_amount(int index) {
+  if (index < 0) index = 0;
+  if (index > 4) index = 4;
+  s_patterns[s_pattern].gate_lfo_amount = (uint8_t)index;
+  shadow_sync(s_pattern);
+  push_gate_lfo(s_patterns[s_pattern], live_bpm());
+}
+int seq_gate_lfo_amount() { return s_patterns[s_pattern].gate_lfo_amount; }
+
+const char *seq_gate_lfo_rate_name(int rate) {
+  return (rate >= 0 && rate <= 6) ? kLfoName[rate] : kLfoName[0];
+}
+
+float seq_gate_lfo_beats(int rate) {
+  return (rate >= 0 && rate <= 6) ? kLfoBeats[rate] : 0.0f;
+}
+
+int seq_gate_lfo_rate_from_beats(float beats) {
+  if (beats <= 0.0f) return 0;
+  for (int i = 1; i < 7; i++)
+    if (fabsf(beats - kLfoBeats[i]) < 0.01f) return i;
+  return 0;   // unknown value: off (never a mis-synced surprise)
+}
 
 void seq_set_step_offset(int step, int osc, int8_t semitones) {
   if (step < 0 || step >= kStepCount) return;
@@ -877,6 +1000,15 @@ void seq_pat_set_gate(int slot, bool half) {
   shadow_sync(slot);
 }
 
+void seq_pat_set_gate_lfo(int slot, int rate, int wave, int amount) {
+  if (slot < 0 || slot >= kPatternCount) return;
+  Pattern &p = s_patterns[slot];
+  p.gate_lfo_rate   = (uint8_t)((rate >= 0 && rate <= 6) ? rate : 0);
+  p.gate_lfo_wave   = wave ? 1 : 0;
+  p.gate_lfo_amount = (uint8_t)((amount >= 0 && amount <= 4) ? amount : 0);
+  shadow_sync(slot);
+}
+
 int8_t seq_pat_fine(int slot, int osc) {
   if (slot < 0 || slot >= kPatternCount) return 0;
   if (osc < 0 || osc >= kOscCount) return 0;
@@ -908,6 +1040,18 @@ int seq_pat_glide(int slot) {
 
 int seq_pat_gate(int slot) {
   return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].gate : 0;
+}
+
+int seq_pat_gate_lfo_rate(int slot) {
+  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].gate_lfo_rate : 0;
+}
+
+int seq_pat_gate_lfo_wave(int slot) {
+  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].gate_lfo_wave : 0;
+}
+
+int seq_pat_gate_lfo_amount(int slot) {
+  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].gate_lfo_amount : 0;
 }
 
 const void *seq_pattern_ptr() { return &s_patterns[s_pattern]; }
@@ -982,6 +1126,8 @@ int seq_playhead() { return s_playhead; }
 // migrations) — the per-pattern values in the bank win once present.
 // v1.2: per-pattern note gate appended (records 64 → 66 bytes); a v1.1
 // bank (64-byte records) is migrated the same way, gate = 100%.
+// v1.3: per-pattern gate-LFO appended (records 66 → 68 bytes); a v1.2
+// bank (66-byte records) migrates the same way, LFO off.
 static constexpr uint32_t kCfgMagic  = 0x43535937;   // "CSY7"
 static constexpr uint32_t kCfgMagic6 = 0x43535936;   // "CSY6" (pre-fine-tune)
 static bool s_nvs_legacy = false;   // loaded from the legacy patN format
@@ -1089,16 +1235,41 @@ bool seq_nvs_load() {
   static PatternLegacy  s_legacy_bank[kPatternCount];   // migration scratch
   static PatternPhase19 s_bank19[kPatternCount];
   static Pattern11      s_bank11[kPatternCount];
+  static Pattern12      s_bank12[kPatternCount];
 
-  // bank blob, four record formats (fields are only ever appended, so a
+  // bank blob, five record formats (fields are only ever appended, so a
   // tier is read field-by-field and its missing tail defaults / seeds):
-  //   66 B — current   (per-pattern settings, types/glide AND note gate)
+  //   68 B — current   (per-pattern settings, types/glide, gate, gate-LFO)
+  //   66 B — v1.2      (per-pattern settings, types/glide, gate)
   //   64 B — v1.1      (per-pattern settings AND types/glide)
   //   60 B — Phase 19  (per-pattern settings, global types/glide)
   //   52 B — 1.0       (offsets/mute/root only)
   size_t nb = prefs.getBytes("bank", s_patterns, sizeof(s_patterns));
   if (nb == sizeof(s_patterns)) {
     loaded = kPatternCount;
+  } else if (prefs.getBytes("bank", s_bank12, sizeof(s_bank12)) ==
+             sizeof(s_bank12)) {
+    for (int i = 0; i < kPatternCount; i++) {
+      Pattern &p = s_patterns[i];
+      const Pattern12 &q = s_bank12[i];
+      memcpy(p.offsets, q.offsets, sizeof(p.offsets));
+      p.mute = q.mute;
+      p.root = q.root;
+      p.scale = q.scale;
+      memcpy(p.fine, q.fine, sizeof(p.fine));
+      p.octaver = q.octaver;
+      p.crush_bits = q.crush_bits;
+      p.crush_hold = q.crush_hold;
+      p.bpm_x10 = q.bpm_x10;
+      memcpy(p.osc_type, q.osc_type, sizeof(p.osc_type));
+      p.glide = q.glide;
+      p.gate = q.gate;
+      p.gate_lfo_rate = 0;   // v1.3 addition: gate-LFO off everywhere
+      p.gate_lfo_wave = 0;
+      p.gate_lfo_amount = 0;
+    }
+    loaded = kPatternCount;
+    Serial.println("[nvs] v1.2 bank migrated (per-pattern gate-LFO added)");
   } else if (prefs.getBytes("bank", s_bank11, sizeof(s_bank11)) ==
              sizeof(s_bank11)) {
     for (int i = 0; i < kPatternCount; i++) {

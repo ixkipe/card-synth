@@ -46,6 +46,16 @@ static int s_crush_hold   = 1;         // 1..64 samples (1 = off)
 static int s_hold_cnt     = 0;
 static float s_hold_val   = 0.0f;
 
+// v1.3 gate-LFO (volume): tempo-synced saw / inverted-saw envelope
+// multiplying the voice gain before the FX. Phase = rendered frames
+// modulo the pushed period — incremental (add + wrap), so it never
+// drifts and a tempo change keeps the phase. Runs through silence too:
+// the modulation is time, not signal.
+static uint32_t s_lfo_period = 0;      // samples per cycle; 0 = off
+static int      s_lfo_wave   = 0;      // 0 saw (0->1), 1 inverted (1->0)
+static float    s_lfo_depth  = 0.0f;   // 0..1 amount
+static uint32_t s_lfo_pos    = 0;      // phase position in samples
+
 static constexpr float kAttackS  = 1.0f / (0.002f * (float)kSampleRate); // 2 ms
 static constexpr float kReleaseS = 1.0f / (0.010f * (float)kSampleRate); // 10 ms
 // gain staging: peak sum is capped at ~1.0 in every octaver mode. 3 plain
@@ -61,6 +71,10 @@ static inline float midi_to_freq(float n) {
 void synth_init() {
   s_voice = Voice{};
   s_stack_len = 0;
+  s_lfo_period = 0;
+  s_lfo_wave = 0;
+  s_lfo_depth = 0.0f;
+  s_lfo_pos = 0;
   for (int i = 0; i < kOscCount; i++) {
     s_osc_type[i]   = OscType::Square;
     s_osc_offset[i] = 0;
@@ -191,6 +205,7 @@ void synth_voice_reset() {
   s_stack_len = 0;
   s_hold_cnt = 0;
   s_hold_val = 0.0f;
+  s_lfo_pos = 0;   // both WAV normalize passes start from phase 0
 }
 
 // ------------------------------------------------------------------
@@ -251,6 +266,21 @@ void synth_set_crush_hold(int hold) {
   s_crush_hold = hold;
 }
 int synth_crush_hold() { return s_crush_hold; }
+
+// ------------------------------------------------------------------
+// v1.3 gate-LFO
+void synth_set_gate_lfo(uint32_t period_samples, int wave, int amount_pct) {
+  if (amount_pct < 0)   amount_pct = 0;
+  if (amount_pct > 100) amount_pct = 100;
+  s_lfo_period = period_samples;
+  s_lfo_wave   = wave ? 1 : 0;
+  s_lfo_depth  = (float)amount_pct / 100.0f;
+  // a shrunk period must not strand the phase outside the new cycle
+  if (s_lfo_period && s_lfo_pos >= s_lfo_period)
+    s_lfo_pos %= s_lfo_period;
+}
+
+void synth_gate_lfo_resync() { s_lfo_pos = 0; }
 
 OscType synth_osc_type(int osc) {
   return (osc >= 0 && osc < kOscCount) ? s_osc_type[osc] : OscType::Square;
@@ -350,6 +380,18 @@ void synth_render(int16_t *out, size_t frames) {
       if (v.gate <= 0.0f) { v.gate = 0.0f; v.gate_dir = 0; }
     }
 
+    // gate-LFO (v1.3): advance the phase every frame — time-based, it
+    // keeps running through silence — then shape the gain
+    float lfo = 1.0f;
+    if (s_lfo_period) {
+      if (++s_lfo_pos >= s_lfo_period) s_lfo_pos = 0;
+      if (s_lfo_depth > 0.0f) {
+        const float ph = (float)s_lfo_pos / (float)s_lfo_period;
+        const float val = s_lfo_wave ? (1.0f - ph) : ph;
+        lfo = (1.0f - s_lfo_depth) + s_lfo_depth * val;
+      }
+    }
+
     if (v.gate <= 0.0f && v.gate_dir == 0) {
       // silent: keep the oscillators free-running (glide source for the
       // next note) but skip the wave math
@@ -419,7 +461,7 @@ void synth_render(int16_t *out, size_t frames) {
       if (v.layer_phase[L] >= 1.0f) v.layer_phase[L] -= 1.0f;
     }
 
-    float sm = acc * gain * v.gate;
+    float sm = acc * gain * v.gate * lfo;
 
     // bitcrusher: sample-hold then bit-depth quantization, post voice-sum
     if (s_crush_hold > 1) {
