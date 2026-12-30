@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 
 #include <Preferences.h>
+#include <nvs.h>       // nvs_get_stats (save-failure diagnostics)
 #include <string.h>
 #include <Arduino.h>   // Serial (tamper report)
 
@@ -32,13 +33,30 @@ struct Pattern {
   // --- per-pattern patch (Phase 19 follow-up) ---
   uint8_t  osc_type[kOscCount];             // OscType 0..3 per osc
   uint8_t  glide;                           // portamento ms (0/20/50/100/200)
-  // --- v1.2: note gate ---
-  uint8_t  gate;                            // 0 = 100% of a step, 1 = 50%
-  // --- v1.3: tempo-synced gate-LFO (volume) ---
-  uint8_t  gate_lfo_rate;                   // 0 off, 1..6 -> kLfoBeats
-  uint8_t  gate_lfo_wave;                   // 0 saw (0->1), 1 inverted (1->0)
-  uint8_t  gate_lfo_amount;                 // 0..4 -> 0/25/50/75/100 %
+  // --- v1.3.1: note gate + gate-LFO packed into ONE byte. The bank
+  // blob lives in the same NVS partition as ~270 entries of foreign
+  // data (16 other namespaces); every extra byte per record is ~50
+  // bytes per bank write, and the 3400-byte bank wedged saves entirely
+  // (see the split-bank note in seq_nvs_save). Layout:
+  //   bit 0     note gate 50% (v1.2)
+  //   bits 1..3 LFO rate 0..6 (v1.3)
+  //   bit  4    LFO wave (0 saw, 1 inverted)
+  //   bits 5..7 LFO amount 0..4 (x25 %)
+  uint8_t  flags;
 };
+
+// packed-flag accessors (the only code that should touch .flags)
+static inline bool    pat_gate50(const Pattern &p)  { return p.flags & 0x01; }
+static inline void    pat_set_gate50(Pattern &p, bool on) {
+  if (on) p.flags |= 0x01; else p.flags &= (uint8_t)~0x01;
+}
+static inline int     pat_lfo_rate(const Pattern &p)   { return (p.flags >> 1) & 0x07; }
+static inline int     pat_lfo_wave(const Pattern &p)   { return (p.flags >> 4) & 0x01; }
+static inline int     pat_lfo_amount(const Pattern &p) { return (p.flags >> 5) & 0x07; }
+static inline void    pat_set_lfo(Pattern &p, int rate, int wave, int amount) {
+  p.flags = (uint8_t)((p.flags & 0x01) | ((rate & 7) << 1) |
+                      (wave ? 0x10 : 0) | ((amount & 7) << 5));
+}
 
 // Migration tiers for the NVS bank blob. The current Pattern's first
 // fields are byte-identical to these layouts (fields are only ever
@@ -73,7 +91,7 @@ struct Pattern11 {                        // v1.1: 64 bytes (no gate)
   uint8_t  osc_type[kOscCount];
   uint8_t  glide;
 };
-struct Pattern12 {                        // v1.2: 66 bytes (no gate-LFO)
+struct Pattern13 {                        // v1.3: 68 bytes (4 loose tail bytes)
   int8_t   offsets[kStepCount][kOscCount];
   uint16_t mute;
   uint8_t  root;
@@ -85,13 +103,16 @@ struct Pattern12 {                        // v1.2: 66 bytes (no gate-LFO)
   uint16_t bpm_x10;
   uint8_t  osc_type[kOscCount];
   uint8_t  glide;
-  uint8_t  gate;
+  uint8_t  gate;                          // v1.2 byte, now flags bit 0
+  uint8_t  gate_lfo_rate;                 // v1.3 bytes, now flags bits 1..7
+  uint8_t  gate_lfo_wave;
+  uint8_t  gate_lfo_amount;
 };
 static_assert(sizeof(PatternLegacy)  == 52, "legacy bank layout drifted");
 static_assert(sizeof(PatternPhase19) == 60, "Phase 19 bank layout drifted");
 static_assert(sizeof(Pattern11)      == 64, "v1.1 bank layout drifted");
-static_assert(sizeof(Pattern12)      == 66, "v1.2 bank layout drifted");
-static_assert(sizeof(Pattern)        == 68, "bank blob layout drifted");
+static_assert(sizeof(Pattern13)      == 68, "v1.3 bank layout drifted");
+static_assert(sizeof(Pattern)        == 66, "bank blob layout drifted");
 
 static Pattern s_patterns[kPatternCount];
 static Pattern s_shadow[kPatternCount];   // pristine copy: tamper detection
@@ -163,10 +184,7 @@ static void pattern_defaults(Pattern &p) {
   p.bpm_x10    = 1200;               // 120 BPM
   for (int o = 0; o < kOscCount; o++) p.osc_type[o] = 0;   // square
   p.glide      = 0;                  // glide off
-  p.gate       = 0;                  // note gate: 100% of a step
-  p.gate_lfo_rate   = 0;             // gate-LFO off
-  p.gate_lfo_wave   = 0;             // saw
-  p.gate_lfo_amount = 0;             // 0 % depth
+  p.flags      = 0;                  // note gate 100% + gate-LFO off
 }
 
 void seq_init() {
@@ -211,15 +229,14 @@ static void push_pattern_settings(const Pattern &p);
 // so tempo edits stay click-free and musical. A pattern with the LFO
 // off (rate 0) pushes period 0.
 static void push_gate_lfo(const Pattern &p, float bpm) {
-  const int rate = (p.gate_lfo_rate < 7) ? p.gate_lfo_rate : 0;
+  const int rate = pat_lfo_rate(p);            // 0..6 by construction
   const float beats = kLfoBeats[rate];
   uint32_t period = 0;
   if (beats > 0.0f && bpm >= 20.0f) {
     period = (uint32_t)(60.0f / bpm * beats * (float)kSampleRate + 0.5f);
     if (period < 64) period = 64;   // paranoia: non-degenerate cycle
   }
-  synth_set_gate_lfo(period, p.gate_lfo_wave ? 1 : 0,
-                     (p.gate_lfo_amount <= 4) ? (int)p.gate_lfo_amount * 25 : 0);
+  synth_set_gate_lfo(period, pat_lfo_wave(p), pat_lfo_amount(p) * 25);
 }
 
 // the tempo the LFO should follow right now: while a master drives the
@@ -308,7 +325,7 @@ static void ext_fire_step() {
   // the 50% gate counts MIDI clocks on the master's stream (all step
   // scales give an even clocks-per-step, so the half point is exact)
   const bool fired = fire_step(s_step);
-  s_ext_gate_clk = (fired && s_patterns[s_pattern].gate)
+  s_ext_gate_clk = (fired && pat_gate50(s_patterns[s_pattern]))
                      ? ext_clocks_per_step() / 2 : 0;
   s_step++;
   if (s_step >= kStepCount) {
@@ -508,7 +525,7 @@ void seq_tick() {
       break;
     }
     const bool fired = fire_step(s_step);
-    s_gate_pending = fired && s_patterns[s_pattern].gate;
+    s_gate_pending = fired && pat_gate50(s_patterns[s_pattern]);
     if (s_gate_pending) s_gate_us = b + dur / 2;
     b += dur;
     s_step++;
@@ -819,10 +836,10 @@ void seq_set_glide_ms(float ms) {
 // Nothing to push to the engine: fire_step reads the current pattern's
 // gate when scheduling the half-step release.
 void seq_set_gate(bool half) {
-  s_patterns[s_pattern].gate = half ? 1 : 0;
+  pat_set_gate50(s_patterns[s_pattern], half);
   shadow_sync(s_pattern);
 }
-bool seq_gate() { return s_patterns[s_pattern].gate != 0; }
+bool seq_gate() { return pat_gate50(s_patterns[s_pattern]); }
 
 // ------------------------------------------------------------------
 // v1.3: per-pattern tempo-synced gate-LFO (volume). UI edits write the
@@ -832,27 +849,30 @@ bool seq_gate() { return s_patterns[s_pattern].gate != 0; }
 void seq_set_gate_lfo_rate(int rate) {
   if (rate < 0) rate = 0;
   if (rate > 6) rate = 6;
-  s_patterns[s_pattern].gate_lfo_rate = (uint8_t)rate;
+  pat_set_lfo(s_patterns[s_pattern], rate, pat_lfo_wave(s_patterns[s_pattern]),
+              pat_lfo_amount(s_patterns[s_pattern]));
   shadow_sync(s_pattern);
   push_gate_lfo(s_patterns[s_pattern], live_bpm());
 }
-int seq_gate_lfo_rate() { return s_patterns[s_pattern].gate_lfo_rate; }
+int seq_gate_lfo_rate() { return pat_lfo_rate(s_patterns[s_pattern]); }
 
 void seq_set_gate_lfo_wave(int wave) {
-  s_patterns[s_pattern].gate_lfo_wave = wave ? 1 : 0;
+  pat_set_lfo(s_patterns[s_pattern], pat_lfo_rate(s_patterns[s_pattern]),
+              wave ? 1 : 0, pat_lfo_amount(s_patterns[s_pattern]));
   shadow_sync(s_pattern);
   push_gate_lfo(s_patterns[s_pattern], live_bpm());
 }
-int seq_gate_lfo_wave() { return s_patterns[s_pattern].gate_lfo_wave; }
+int seq_gate_lfo_wave() { return pat_lfo_wave(s_patterns[s_pattern]); }
 
 void seq_set_gate_lfo_amount(int index) {
   if (index < 0) index = 0;
   if (index > 4) index = 4;
-  s_patterns[s_pattern].gate_lfo_amount = (uint8_t)index;
+  pat_set_lfo(s_patterns[s_pattern], pat_lfo_rate(s_patterns[s_pattern]),
+              pat_lfo_wave(s_patterns[s_pattern]), index);
   shadow_sync(s_pattern);
   push_gate_lfo(s_patterns[s_pattern], live_bpm());
 }
-int seq_gate_lfo_amount() { return s_patterns[s_pattern].gate_lfo_amount; }
+int seq_gate_lfo_amount() { return pat_lfo_amount(s_patterns[s_pattern]); }
 
 const char *seq_gate_lfo_rate_name(int rate) {
   return (rate >= 0 && rate <= 6) ? kLfoName[rate] : kLfoName[0];
@@ -996,16 +1016,15 @@ void seq_pat_set_glide(int slot, uint8_t ms) {
 
 void seq_pat_set_gate(int slot, bool half) {
   if (slot < 0 || slot >= kPatternCount) return;
-  s_patterns[slot].gate = half ? 1 : 0;
+  pat_set_gate50(s_patterns[slot], half);
   shadow_sync(slot);
 }
 
 void seq_pat_set_gate_lfo(int slot, int rate, int wave, int amount) {
   if (slot < 0 || slot >= kPatternCount) return;
   Pattern &p = s_patterns[slot];
-  p.gate_lfo_rate   = (uint8_t)((rate >= 0 && rate <= 6) ? rate : 0);
-  p.gate_lfo_wave   = wave ? 1 : 0;
-  p.gate_lfo_amount = (uint8_t)((amount >= 0 && amount <= 4) ? amount : 0);
+  pat_set_lfo(p, (rate >= 0 && rate <= 6) ? rate : 0, wave ? 1 : 0,
+              (amount >= 0 && amount <= 4) ? amount : 0);
   shadow_sync(slot);
 }
 
@@ -1039,19 +1058,19 @@ int seq_pat_glide(int slot) {
 }
 
 int seq_pat_gate(int slot) {
-  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].gate : 0;
+  return (slot >= 0 && slot < kPatternCount) ? pat_gate50(s_patterns[slot]) : 0;
 }
 
 int seq_pat_gate_lfo_rate(int slot) {
-  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].gate_lfo_rate : 0;
+  return (slot >= 0 && slot < kPatternCount) ? pat_lfo_rate(s_patterns[slot]) : 0;
 }
 
 int seq_pat_gate_lfo_wave(int slot) {
-  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].gate_lfo_wave : 0;
+  return (slot >= 0 && slot < kPatternCount) ? pat_lfo_wave(s_patterns[slot]) : 0;
 }
 
 int seq_pat_gate_lfo_amount(int slot) {
-  return (slot >= 0 && slot < kPatternCount) ? s_patterns[slot].gate_lfo_amount : 0;
+  return (slot >= 0 && slot < kPatternCount) ? pat_lfo_amount(s_patterns[slot]) : 0;
 }
 
 const void *seq_pattern_ptr() { return &s_patterns[s_pattern]; }
@@ -1128,6 +1147,12 @@ int seq_playhead() { return s_playhead; }
 // bank (64-byte records) is migrated the same way, gate = 100%.
 // v1.3: per-pattern gate-LFO appended (records 66 → 68 bytes); a v1.2
 // bank (66-byte records) migrates the same way, LFO off.
+// v1.3.1: the gate+LFO bytes PACKED into one flags byte (records
+// 68 → 66 bytes) and the bank SPLIT into bank0/bank1 (see
+// seq_nvs_save for why). A v1.3 bank (68-byte records) is migrated
+// field-by-field with the tail repacked; a v1.2 bank (66-byte records)
+// needs NO tier — its byte 64 is the gate byte (0/1), which reads
+// correctly as flags bit 0 (LFO bits stay 0 = off).
 static constexpr uint32_t kCfgMagic  = 0x43535937;   // "CSY7"
 static constexpr uint32_t kCfgMagic6 = 0x43535936;   // "CSY6" (pre-fine-tune)
 static bool s_nvs_legacy = false;   // loaded from the legacy patN format
@@ -1192,11 +1217,51 @@ bool seq_wipe_project() {
   return ok;
 }
 
+// save-failure detail: which write failed + the NVS entry budget at that
+// moment (each bank key is 1650 B = 53 entries; cfg 72 B = 4 entries)
+static void nvs_save_fail_detail(const char *key, size_t bytes) {
+  nvs_stats_t st = {};
+  if (nvs_get_stats(nullptr, &st) == ESP_OK)
+    Serial.printf("[nvs] %s write FAILED (%u B): used=%u free=%u avail=%u total=%u\n",
+                  key, (unsigned)bytes, (unsigned)st.used_entries,
+                  (unsigned)st.free_entries, (unsigned)st.available_entries,
+                  (unsigned)st.total_entries);
+  else
+    Serial.printf("[nvs] %s write FAILED (%u B) (stats unavailable)\n",
+                  key, (unsigned)bytes);
+}
+
 bool seq_nvs_save() {
   Preferences prefs;
-  if (!prefs.begin("cardsynth", false)) return false;
-  bool ok = true;
-  ok = prefs.putBytes("bank", s_patterns, sizeof(s_patterns)) > 0;
+  if (!prefs.begin("cardsynth", false)) {
+    Serial.println("[nvs] save FAILED: cannot open prefs (rw)");
+    return false;
+  }
+  // v1.3.1: the bank goes out SPLIT — "bank0" (patterns 1-25) +
+  // "bank1" (26-50), 1650 B each = 53 entries per write. The single
+  // 3400-byte blob needed 108 of a page's 126 entries per update, and
+  // with ~270 entries of foreign namespaces in this partition (the NVS
+  // budget is total − live − one reserved GC page) the two update
+  // generations could no longer coexist — saves FAILED at the margin.
+  // Both keys are written BEFORE the old single "bank" is retired: if
+  // either write fails, that blob remains a fallback copy of the
+  // previous save and the next save retries the transition.
+  static const size_t kBankHalf = sizeof(s_patterns) / 2;   // 1650 B
+  const uint8_t *base = (const uint8_t *)s_patterns;
+  const bool transition = prefs.getBytesLength("bank") > 0;
+  if (transition) {
+    // split keys of another record era would sit dead on the entry
+    // budget during the fresh writes — drop wrong-size leftovers
+    if (prefs.getBytesLength("bank0") != kBankHalf) prefs.remove("bank0");
+    if (prefs.getBytesLength("bank1") != kBankHalf) prefs.remove("bank1");
+  }
+  bool ok = prefs.putBytes("bank0", base, kBankHalf) > 0;
+  if (ok) ok = prefs.putBytes("bank1", base + kBankHalf, kBankHalf) > 0;
+  if (!ok) nvs_save_fail_detail(ok ? "bank1" : "bank0", kBankHalf);
+  if (ok && transition) {
+    prefs.remove("bank");
+    Serial.println("[nvs] single-bank blob retired (bank0/bank1 now)");
+  }
 
   SavedConfig cfg = {};
   cfg.magic = kCfgMagic;
@@ -1213,7 +1278,10 @@ bool seq_nvs_save() {
   cfg.crush_hold = synth_crush_hold();
   for (int i = 0; i < kSongSlots; i++) cfg.song[i] = s_song[i];
   cfg.song_loop = s_song_loop ? 1 : 0;
-  if (ok) ok = prefs.putBytes("cfg", &cfg, sizeof(cfg)) > 0;
+  if (ok) {
+    ok = prefs.putBytes("cfg", &cfg, sizeof(cfg)) > 0;
+    if (!ok) nvs_save_fail_detail("cfg", sizeof(cfg));
+  }
   // legacy migration: the per-pattern blobs are dead weight once the bank
   // blob exists — drop them on this save
   if (ok && s_nvs_legacy) {
@@ -1235,23 +1303,51 @@ bool seq_nvs_load() {
   static PatternLegacy  s_legacy_bank[kPatternCount];   // migration scratch
   static PatternPhase19 s_bank19[kPatternCount];
   static Pattern11      s_bank11[kPatternCount];
-  static Pattern12      s_bank12[kPatternCount];
+  static Pattern13      s_bank13[kPatternCount];
 
-  // bank blob, five record formats (fields are only ever appended, so a
-  // tier is read field-by-field and its missing tail defaults / seeds):
-  //   68 B — current   (per-pattern settings, types/glide, gate, gate-LFO)
-  //   66 B — v1.2      (per-pattern settings, types/glide, gate)
+  // v1.3.1: the bank is stored SPLIT — "bank0" (patterns 1-25) +
+  // "bank1" (26-50), 1650 B each. The original single 3400-byte blob
+  // needs 108 of a page's 126 entries per write, and this partition
+  // also carries ~270 entries of foreign namespaces (16 of them), so a
+  // whole-bank update periodically found no page with room and saves
+  // FAILED (the two generations briefly coexist during an update; the
+  // NVS budget is total − live − one reserved page). Two 1650-byte
+  // keys need 53 entries each — a fraction of any page. A single
+  // "bank" of any era still loads (read below); it is retired on the
+  // first successful save.
+  static const size_t kBankHalf = sizeof(s_patterns) / 2;   // 1650 B
+
+  if (prefs.getBytesLength("bank0") == kBankHalf &&
+      prefs.getBytesLength("bank1") == kBankHalf) {
+    size_t n0 = prefs.getBytes("bank0", s_patterns, kBankHalf);
+    size_t n1 = prefs.getBytes("bank1",
+                               (uint8_t *)s_patterns + kBankHalf, kBankHalf);
+    if (n0 == kBankHalf && n1 == kBankHalf) {
+      loaded = kPatternCount;
+      Serial.println("[nvs] bank0/bank1 loaded");
+    }
+  }
+
+  size_t nb = 0;
+  if (loaded == 0) {
+  // single "bank" blob, five record formats (fields are only ever
+  // appended, so a tier is read field-by-field and its missing tail
+  // defaults / seeds):
+  //   66 B — current (v1.3.1: packed gate+LFO flags) — ALSO reads
+  //          v1.2-era banks correctly (their byte 64 is the gate byte,
+  //          0 or 1, which IS flags bit 0; LFO bits stay 0 = off)
+  //   68 B — v1.3      (gate + 3 loose LFO bytes)
   //   64 B — v1.1      (per-pattern settings AND types/glide)
   //   60 B — Phase 19  (per-pattern settings, global types/glide)
   //   52 B — 1.0       (offsets/mute/root only)
-  size_t nb = prefs.getBytes("bank", s_patterns, sizeof(s_patterns));
+  nb = prefs.getBytes("bank", s_patterns, sizeof(s_patterns));
   if (nb == sizeof(s_patterns)) {
     loaded = kPatternCount;
-  } else if (prefs.getBytes("bank", s_bank12, sizeof(s_bank12)) ==
-             sizeof(s_bank12)) {
+  } else if (prefs.getBytes("bank", s_bank13, sizeof(s_bank13)) ==
+             sizeof(s_bank13)) {
     for (int i = 0; i < kPatternCount; i++) {
       Pattern &p = s_patterns[i];
-      const Pattern12 &q = s_bank12[i];
+      const Pattern13 &q = s_bank13[i];
       memcpy(p.offsets, q.offsets, sizeof(p.offsets));
       p.mute = q.mute;
       p.root = q.root;
@@ -1263,13 +1359,11 @@ bool seq_nvs_load() {
       p.bpm_x10 = q.bpm_x10;
       memcpy(p.osc_type, q.osc_type, sizeof(p.osc_type));
       p.glide = q.glide;
-      p.gate = q.gate;
-      p.gate_lfo_rate = 0;   // v1.3 addition: gate-LFO off everywhere
-      p.gate_lfo_wave = 0;
-      p.gate_lfo_amount = 0;
+      pat_set_lfo(p, q.gate_lfo_rate, q.gate_lfo_wave, q.gate_lfo_amount);
+      pat_set_gate50(p, q.gate != 0);
     }
     loaded = kPatternCount;
-    Serial.println("[nvs] v1.2 bank migrated (per-pattern gate-LFO added)");
+    Serial.println("[nvs] v1.3 bank migrated (gate+LFO packed, bank split)");
   } else if (prefs.getBytes("bank", s_bank11, sizeof(s_bank11)) ==
              sizeof(s_bank11)) {
     for (int i = 0; i < kPatternCount; i++) {
@@ -1286,7 +1380,7 @@ bool seq_nvs_load() {
       p.bpm_x10 = q.bpm_x10;
       memcpy(p.osc_type, q.osc_type, sizeof(p.osc_type));
       p.glide = q.glide;
-      p.gate = 0;   // v1.2 addition: whole-step gate everywhere
+      p.flags = 0;   // v1.2 addition: whole-step gate; LFO off
     }
     loaded = kPatternCount;
     Serial.println("[nvs] v1.1 bank migrated (per-pattern note gate added)");
@@ -1345,6 +1439,7 @@ bool seq_nvs_load() {
       Serial.println("[nvs] legacy patN blobs loaded");
     }
   }
+  }   // single-"bank" fallback chain (skipped when bank0/bank1 loaded)
 
   SavedConfig cfg = {};   // zero-init: a CSY6 tail (former pad) reads as 0 cents
   size_t n = prefs.getBytes("cfg", &cfg, sizeof(cfg));

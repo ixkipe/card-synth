@@ -1,6 +1,6 @@
 # CardSynth
 
-**Version 1.3**
+**Version 1.3.1**
 
 A monophonic synthesizer with a built-in 16-step sequencer for the
 [M5Stack Cardputer ADV](https://shop.m5stack.com/). One key press gives you
@@ -25,6 +25,20 @@ yourself.
   `gateLFO 1/8D inv 75%`. Follows the pattern's own tempo (or a MIDI
   master's measured tempo while slaved), restarts on every downbeat,
   affects live playing too, and the WAV export renders it.
+
+## What's new in 1.3.1
+
+- **Save reliability fix** — saving (`w`) could fail (`FAILED` in the
+  header) once a pattern carried new settings. The NVS partition also
+  holds ~270 entries of other projects' data, and the single 3400-byte
+  pattern bank needed 108 of a page's 126 entries per write — during an
+  update two such generations coexist and the write ran out of budget.
+  The bank is now stored as **two 1650-byte keys** (patterns 1–25 /
+  26–50, 53 entries per write) and the gate+LFO settings are packed into
+  one byte (66-byte records — the proven 1.2-era size). Existing saves
+  load as-is and migrate on the next save; failed writes always leave
+  the previous bank intact, and the serial log now prints the exact
+  failing key plus NVS stats on any save failure.
 
 ## What's new in 1.2
 
@@ -410,6 +424,6 @@ keyboard health, USB-MIDI counters).
 Phases 0–5 complete (engine, sequencer, FX, persistence, song mode); Phase 7
 (USB-MIDI sync) implemented and unit-tested on the PC, pending the on-device
 Roland T-8/S-1 link test. Remaining: Phase 6 (gain staging, transition
-polish). v1.2 added the battery indicator (top-right of every page) and
-the per-pattern note gate (100 % / 50 % of a step); v1.3 adds the
-tempo-synced gate-LFO (1/2…1/16 + dotted, saw/inverted saw, 0–100 %).
+polish). v1.2 added the battery indicator and the note gate; v1.3 added
+the tempo-synced gate-LFO; v1.3.1 fixed the save reliability (split bank
+keys + packed gate/LFO flags).

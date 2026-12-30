@@ -170,7 +170,7 @@ enum Page : uint8_t {
 static uint8_t s_page = PAGE_PLAY;
 
 // firmware version (boot banner + PLAY page header)
-static constexpr const char *kVersion = "1.3";
+static constexpr const char *kVersion = "1.3.1";
 
 static int    s_sel_osc = 0;         // selected oscillator (0..2)
 static bool   s_fine_mode = false;   // PATCH: fine-mode (cents editing) on
